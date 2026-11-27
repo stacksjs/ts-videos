@@ -4,7 +4,7 @@
  */
 
 import type { Source, Target, VideoTrack, AudioTrack, Track, EncodedPacket, MediaMetadata, VideoCodec, AudioCodec } from 'ts-videos'
-import { InputFormat, OutputFormat, Demuxer, Muxer, Reader } from 'ts-videos'
+import { InputFormat, OutputFormat, Demuxer, Muxer, Reader, parseH264Sps, parseH265Sps, splitAnnexBNalUnits } from 'ts-videos'
 
 // MPEG-TS constants
 const TS_PACKET_SIZE = 188
@@ -283,6 +283,35 @@ function isVideoStreamType(streamType: number): boolean {
     streamType === STREAM_TYPE_H265
 }
 
+/** How many of a stream's first packets to search for its sequence parameter set. */
+const SPS_SEARCH_PACKETS = 120
+
+/**
+ * An H.264 or H.265 stream's picture size, cropped, from the first sequence
+ * parameter set its packets carry; null when there is none, or none parses.
+ */
+function videoSizeOf(streamType: number, packets: { data: Uint8Array }[]): { width: number, height: number } | null {
+  if (streamType !== STREAM_TYPE_H264 && streamType !== STREAM_TYPE_H265)
+    return null
+  // The SPS travels with each keyframe; a stream cut mid-GOP reaches one a few packets in.
+  for (const packet of packets.slice(0, SPS_SEARCH_PACKETS)) {
+    for (const nal of splitAnnexBNalUnits(packet.data)) {
+      const isSps = streamType === STREAM_TYPE_H264 ? (nal[0] & 0x1F) === 7 : ((nal[0] >> 1) & 0x3F) === 33
+      if (!isSps)
+        continue
+      try {
+        const sps = streamType === STREAM_TYPE_H264 ? parseH264Sps(nal) : parseH265Sps(nal)
+        if (sps.width > 0 && sps.height > 0)
+          return { width: sps.width, height: sps.height }
+      }
+      catch {
+        // A damaged SPS: the next keyframe brings another.
+      }
+    }
+  }
+  return null
+}
+
 function isAudioStreamType(streamType: number): boolean {
   return streamType === STREAM_TYPE_MPEG1_AUDIO ||
     streamType === STREAM_TYPE_MPEG2_AUDIO ||
@@ -476,13 +505,14 @@ export class TsDemuxer extends Demuxer {
       const codec = streamTypeToCodec(stream.streamType)
 
       if (isVideoStreamType(stream.streamType)) {
+        const size = videoSizeOf(stream.streamType, stream.packets)
         const track: VideoTrack = {
           type: 'video',
           id: trackId++,
           index: this._tracks.length,
           codec: codec as VideoCodec,
-          width: 0, // Would need to parse codec-specific data
-          height: 0,
+          width: size?.width ?? 0,
+          height: size?.height ?? 0,
           isDefault: this._tracks.filter(t => t.type === 'video').length === 0,
         }
         stream.track = track
