@@ -283,6 +283,53 @@ function isVideoStreamType(streamType: number): boolean {
     streamType === STREAM_TYPE_H265
 }
 
+const AAC_SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+
+/** The ADTS frames a PES payload holds, each with its header; null when it does not start with one. */
+function adtsFramesOf(payload: Uint8Array): { data: Uint8Array, sampleRate: number }[] | null {
+  const frames: { data: Uint8Array, sampleRate: number }[] = []
+  let at = 0
+  while (at + 7 <= payload.length && payload[at] === 0xFF && (payload[at + 1] & 0xF6) === 0xF0) {
+    const length = ((payload[at + 3] & 0x03) << 11) | (payload[at + 4] << 3) | (payload[at + 5] >> 5)
+    const sampleRate = AAC_SAMPLE_RATES[(payload[at + 2] >> 2) & 0x0F]
+    if (length < 7 || at + length > payload.length || !sampleRate)
+      break
+    frames.push({ data: payload.subarray(at, at + length), sampleRate })
+    at += length
+  }
+  return frames.length && at === payload.length ? frames : null
+}
+
+const MPEG_AUDIO_RATES: Record<number, number[]> = { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] }
+
+/**
+ * An audio stream's rate and channel count from its first frame header, and
+ * for AAC the AudioSpecificConfig its ADTS header implies, which decoders
+ * are configured with.
+ */
+function audioFormatOf(streamType: number, packets: { data: Uint8Array }[]): { sampleRate: number, channels: number, config?: Uint8Array } | null {
+  const data = packets[0]?.data
+  if (!data || data.length < 7 || data[0] !== 0xFF)
+    return null
+  if (streamType === STREAM_TYPE_AAC && (data[1] & 0xF6) === 0xF0) {
+    const objectType = ((data[2] >> 6) & 0x03) + 1
+    const rateIndex = (data[2] >> 2) & 0x0F
+    const channels = ((data[2] & 0x01) << 2) | (data[3] >> 6)
+    const sampleRate = AAC_SAMPLE_RATES[rateIndex]
+    if (!sampleRate || !channels)
+      return null
+    const config = new Uint8Array([(objectType << 3) | (rateIndex >> 1), ((rateIndex & 0x01) << 7) | (channels << 3)])
+    return { sampleRate, channels, config }
+  }
+  if ((streamType === STREAM_TYPE_MPEG1_AUDIO || streamType === STREAM_TYPE_MPEG2_AUDIO) && (data[1] & 0xE0) === 0xE0) {
+    const sampleRate = MPEG_AUDIO_RATES[(data[1] >> 3) & 0x03]?.[(data[2] >> 2) & 0x03]
+    if (!sampleRate)
+      return null
+    return { sampleRate, channels: (data[3] >> 6) === 3 ? 1 : 2 }
+  }
+  return null
+}
+
 /** How many of a stream's first packets to search for its sequence parameter set. */
 const SPS_SEARCH_PACKETS = 120
 
@@ -443,12 +490,27 @@ export class TsDemuxer extends Demuxer {
         ? this.detectKeyframe(pes.payload, stream.streamType)
         : true
 
-      stream.packets.push({
-        data: pes.payload,
-        pts: pes.pts,
-        dts: pes.dts,
-        isKeyframe,
-      })
+      const frames = stream.streamType === STREAM_TYPE_AAC ? adtsFramesOf(pes.payload) : null
+      if (frames) {
+        // A PES may carry several ADTS frames; each is a packet of its own, 1024 samples after the last.
+        frames.forEach((frame, i) => {
+          const offset = i * 1024 / frame.sampleRate
+          stream.packets.push({
+            data: frame.data,
+            pts: pes.pts === undefined ? undefined : pes.pts + offset,
+            dts: pes.dts === undefined ? undefined : pes.dts + offset,
+            isKeyframe: true,
+          })
+        })
+      }
+      else {
+        stream.packets.push({
+          data: pes.payload,
+          pts: pes.pts,
+          dts: pes.dts,
+          isKeyframe,
+        })
+      }
     }
   }
 
@@ -519,13 +581,16 @@ export class TsDemuxer extends Demuxer {
         this._tracks.push(track)
       }
       else if (isAudioStreamType(stream.streamType)) {
+        const format = audioFormatOf(stream.streamType, stream.packets)
         const track: AudioTrack = {
           type: 'audio',
           id: trackId++,
           index: this._tracks.length,
           codec: codec as AudioCodec,
-          sampleRate: 48000, // Default, would need to parse from stream
-          channels: 2,
+          // What the stream's first frame header says; 48 kHz stereo only when there is none to read.
+          sampleRate: format?.sampleRate ?? 48000,
+          channels: format?.channels ?? 2,
+          ...(format?.config ? { codecDescription: format.config } : {}),
           isDefault: this._tracks.filter(t => t.type === 'audio').length === 0,
         }
         stream.track = track
@@ -596,12 +661,194 @@ export class TsDemuxer extends Demuxer {
   }
 }
 
+/** One track as the writer puts it into the stream. */
+interface TsOutputStream {
+  pid: number
+  streamType: number
+  /** What a PES header calls the stream: 0xE0 for video, 0xC0 for audio. */
+  streamId: number
+  codec: string
+  /** H.264 or H.265 from MP4 or Matroska: the NAL length size, and the parameter sets as Annex B. */
+  nal?: { lengthSize: number, parameterSets: Uint8Array }
+  /** AAC from MP4 or Matroska: the ADTS header fields its AudioSpecificConfig gives. */
+  adts?: { profile: number, rateIndex: number, channels: number }
+}
+
+interface TsQueuedPes {
+  stream: TsOutputStream
+  payload: Uint8Array
+  pts: number
+  dts: number
+  isKeyframe: boolean
+}
+
+const PMT_PID = 0x1000
+const FIRST_STREAM_PID = 0x100
+const START_CODE = new Uint8Array([0, 0, 0, 1])
+/** Access unit delimiters, which start each picture in a transport stream. */
+const H264_AUD = new Uint8Array([0, 0, 0, 1, 0x09, 0xF0])
+const H265_AUD = new Uint8Array([0, 0, 0, 1, 0x46, 0x01, 0x50])
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0))
+  let at = 0
+  for (const part of parts) {
+    out.set(part, at)
+    at += part.length
+  }
+  return out
+}
+
+/** The NAL length size and the parameter sets (Annex B) of an avcC or hvcC record; null when it is not one. */
+function parameterSetsOf(codec: string, record: Uint8Array): { lengthSize: number, parameterSets: Uint8Array } | null {
+  if (record.length < 7 || record[0] !== 1)
+    return null
+  const sets: Uint8Array[] = []
+  const read = (at: number): number | null => {
+    if (at + 2 > record.length)
+      return null
+    const length = (record[at] << 8) | record[at + 1]
+    if (at + 2 + length > record.length)
+      return null
+    sets.push(START_CODE, record.subarray(at + 2, at + 2 + length))
+    return at + 2 + length
+  }
+  let at: number | null
+  let lengthSize: number
+  if (codec === 'h264') {
+    // Version, profile, compatibility, level, length size; then the SPS count and SPSs, the PPS count and PPSs.
+    lengthSize = (record[4] & 0x03) + 1
+    at = 5
+    for (const countMask of [0x1F, 0xFF]) {
+      const count = record[at!] & countMask
+      at = at! + 1
+      for (let i = 0; i < count && at !== null; i++) at = read(at)
+      if (at === null)
+        return null
+    }
+  }
+  else {
+    // 22 bytes of profile and format, the length size in the last; then arrays of VPS, SPS and PPS.
+    if (record.length < 23)
+      return null
+    lengthSize = (record[21] & 0x03) + 1
+    const arrays = record[22]
+    at = 23
+    for (let a = 0; a < arrays && at !== null; a++) {
+      if (at + 3 > record.length)
+        return null
+      const count = (record[at + 1] << 8) | record[at + 2]
+      at += 3
+      for (let i = 0; i < count && at !== null; i++) at = read(at)
+    }
+    if (at === null)
+      return null
+  }
+  return lengthSize === 3 ? null : { lengthSize, parameterSets: concatBytes(sets) }
+}
+
+/** NAL units with a length before each, as MP4 and Matroska hold them, rewritten with a start code before each. */
+function lengthPrefixedToAnnexB(data: Uint8Array, lengthSize: number): Uint8Array {
+  const parts: Uint8Array[] = []
+  let at = 0
+  while (at + lengthSize <= data.length) {
+    let length = 0
+    for (let i = 0; i < lengthSize; i++) length = length * 256 + data[at + i]
+    at += lengthSize
+    if (length === 0 || at + length > data.length)
+      throw new Error('An H.264 or H.265 packet\'s NAL lengths do not match its size')
+    parts.push(START_CODE, data.subarray(at, at + length))
+    at += length
+  }
+  return concatBytes(parts)
+}
+
+/** ADTS's profile, rate index and channel configuration from an AudioSpecificConfig; null when ADTS cannot say them. */
+function adtsFieldsOf(config: Uint8Array): { profile: number, rateIndex: number, channels: number } | null {
+  let position = 0
+  const read = (bits: number): number => {
+    let value = 0
+    for (let i = 0; i < bits; i++, position++) value = value * 2 + ((config[position >> 3] >> (7 - (position & 7))) & 1)
+    return value
+  }
+  if (config.length < 2)
+    return null
+  const objectType = (): number => {
+    const type = read(5)
+    return type === 31 ? 32 + read(6) : type
+  }
+  let type = objectType()
+  const rateIndex = read(4)
+  // A rate given outright, rather than by index, has no ADTS equivalent.
+  if (rateIndex === 15)
+    return null
+  const channels = read(4)
+  // SBR and PS signalled outright: the core's type follows the output rate. ADTS names the core; decoders find SBR themselves.
+  if (type === 5 || type === 29) {
+    if (read(4) === 15)
+      read(24)
+    type = objectType()
+  }
+  // ADTS's two bits of profile reach AAC Main, LC, SSR and LTP; channel configuration 0 points at a table it cannot carry.
+  if (type < 1 || type > 4 || channels < 1 || channels > 7)
+    return null
+  return { profile: type - 1, rateIndex, channels }
+}
+
+function adtsHeader(fields: { profile: number, rateIndex: number, channels: number }, payloadLength: number): Uint8Array {
+  const frameLength = 7 + payloadLength
+  if (frameLength > 0x1FFF)
+    throw new Error('An AAC frame is too long for an ADTS header')
+  return new Uint8Array([
+    0xFF,
+    0xF1, // MPEG-4, layer 0, no CRC
+    (fields.profile << 6) | (fields.rateIndex << 2) | (fields.channels >> 2),
+    ((fields.channels & 0x03) << 6) | (frameLength >> 11),
+    (frameLength >> 3) & 0xFF,
+    ((frameLength & 0x07) << 5) | 0x1F,
+    0xFC, // buffer fullness 0x7FF (variable rate), one raw data block
+  ])
+}
+
+/** Seconds on MPEG-TS's 90 kHz clock, wrapped to its 33 bits. */
+function clock90k(seconds: number): number {
+  const wrap = 2 ** 33
+  return ((Math.round(seconds * 90000) % wrap) + wrap) % wrap
+}
+
+/** A PES timestamp: four bits of prefix, then 33 bits split 3/15/15 with a marker bit after each part. */
+function writeClock(bytes: Uint8Array, at: number, prefix: number, value: number): void {
+  bytes[at] = (prefix << 4) | ((Math.floor(value / 2 ** 30) & 0x07) << 1) | 1
+  bytes[at + 1] = Math.floor(value / 2 ** 22) & 0xFF
+  bytes[at + 2] = ((Math.floor(value / 2 ** 15) & 0x7F) << 1) | 1
+  bytes[at + 3] = Math.floor(value / 2 ** 7) & 0xFF
+  bytes[at + 4] = ((value % 128) << 1) | 1
+}
+
+/** A program clock reference: the 33-bit 90 kHz base, six reserved bits, and a 27 MHz extension of 0. */
+function pcrBytes(base: number): number[] {
+  return [
+    Math.floor(base / 2 ** 25) & 0xFF,
+    Math.floor(base / 2 ** 17) & 0xFF,
+    Math.floor(base / 2 ** 9) & 0xFF,
+    Math.floor(base / 2) & 0xFF,
+    ((base % 2) << 7) | 0x7E,
+    0x00,
+  ]
+}
+
+/**
+ * Writes MPEG-TS as players and HLS expect it, from packets as any reader
+ * hands them over: H.264 and H.265 in Annex B form with their parameter sets
+ * before each keyframe, AAC in ADTS frames, a PCR on the video, and PAT and
+ * PMT again before each keyframe so a cut segment starts readable. A track
+ * added without a decoder record is taken to be in Annex B or ADTS form
+ * already, as another transport stream's packets are, and passes through.
+ */
 export class TsMuxer extends Muxer {
-  private packets: { pid: number, data: Uint8Array, pts?: number, dts?: number, isKeyframe: boolean }[] = []
-  private nextPid = 0x100
-  private pcrPid = 0x100
+  private outputStreams: Map<number, TsOutputStream> = new Map()
+  private queue: TsQueuedPes[] = []
   private continuityCounters: Map<number, number> = new Map()
-  private programNumber = 1
 
   get formatName(): string {
     return 'mpegts'
@@ -611,229 +858,209 @@ export class TsMuxer extends Muxer {
     return 'video/mp2t'
   }
 
-  protected onTrackAdded(track: { type: string, config: unknown }): void {
-    const pid = this.nextPid++
-    if (track.type === 'video' && this.pcrPid === 0x100) {
-      this.pcrPid = pid
+  protected onTrackAdded(track: { id: number, type: string, config: unknown }): void {
+    const pid = FIRST_STREAM_PID + this.outputStreams.size
+    const config = track.config as { codec: string, sampleRate?: number, codecDescription?: Uint8Array }
+    const description = config.codecDescription?.length ? config.codecDescription : undefined
+    let stream: TsOutputStream
+    if (track.type === 'video' && (config.codec === 'h264' || config.codec === 'h265')) {
+      const nal = description ? parameterSetsOf(config.codec, description) : null
+      if (description && !nal)
+        throw new Error(`The ${config.codec} track's decoder record could not be read, so its packets cannot be written as MPEG-TS`)
+      stream = { pid, streamType: config.codec === 'h264' ? STREAM_TYPE_H264 : STREAM_TYPE_H265, streamId: 0xE0, codec: config.codec, ...(nal ? { nal } : {}) }
     }
+    else if (track.type === 'audio' && config.codec === 'aac') {
+      const adts = description ? adtsFieldsOf(description) : null
+      if (description && !adts)
+        throw new Error('This AAC track\'s configuration has no ADTS equivalent, so it cannot be written as MPEG-TS')
+      stream = { pid, streamType: STREAM_TYPE_AAC, streamId: 0xC0, codec: 'aac', ...(adts ? { adts } : {}) }
+    }
+    else if (track.type === 'audio' && config.codec === 'mp3') {
+      // MPEG-1 audio runs at 32 kHz and above; below that it is MPEG-2's half rates.
+      stream = { pid, streamType: (config.sampleRate ?? 44100) >= 32000 ? STREAM_TYPE_MPEG1_AUDIO : STREAM_TYPE_MPEG2_AUDIO, streamId: 0xC0, codec: 'mp3' }
+    }
+    else {
+      throw new Error(`MPEG-TS output carries H.264, H.265, AAC and MP3, not ${track.type === 'subtitle' ? 'subtitles' : config.codec}`)
+    }
+    this.outputStreams.set(track.id, stream)
   }
 
   protected async writeHeader(): Promise<void> {
-    // PAT and PMT will be written with first packet
+    // The tables and packets are written in the trailer, once every track is known.
   }
 
-  protected async writeVideoPacket(track: unknown, packet: EncodedPacket): Promise<void> {
-    const pid = 0x100 // First video PID
-    this.packets.push({
-      pid,
-      data: packet.data,
-      pts: packet.timestamp,
-      dts: packet.dts ?? packet.timestamp,
-      isKeyframe: packet.isKeyframe,
-    })
+  protected async writeVideoPacket(track: { id: number }, packet: EncodedPacket): Promise<void> {
+    const stream = this.outputStreams.get(track.id)!
+    let payload = packet.data
+    // A track with an avcC or hvcC record is length-prefixed throughout. Its first bytes cannot say otherwise:
+    // a 256 to 511-byte NAL's length, 00 00 01 xx, reads as a start code.
+    if (stream.nal) {
+      const frame = lengthPrefixedToAnnexB(payload, stream.nal.lengthSize)
+      const delimiter = stream.codec === 'h264' ? H264_AUD : H265_AUD
+      payload = concatBytes(packet.isKeyframe ? [delimiter, stream.nal.parameterSets, frame] : [delimiter, frame])
+    }
+    this.enqueue(stream, payload, packet)
   }
 
-  protected async writeAudioPacket(track: unknown, packet: EncodedPacket): Promise<void> {
-    const pid = 0x101 // First audio PID
-    this.packets.push({
-      pid,
-      data: packet.data,
-      pts: packet.timestamp,
-      dts: packet.dts ?? packet.timestamp,
-      isKeyframe: true,
-    })
+  protected async writeAudioPacket(track: { id: number }, packet: EncodedPacket): Promise<void> {
+    const stream = this.outputStreams.get(track.id)!
+    let payload = packet.data
+    // A track with an AudioSpecificConfig holds bare frames, as MP4 and Matroska do; one without should already be ADTS.
+    if (stream.adts) {
+      payload = concatBytes([adtsHeader(stream.adts, payload.length), payload])
+    }
+    else if (stream.codec === 'aac' && !(payload.length >= 7 && payload[0] === 0xFF && (payload[1] & 0xF6) === 0xF0)) {
+      throw new Error('AAC frames without an ADTS header need the track\'s AudioSpecificConfig to be written as MPEG-TS')
+    }
+    this.enqueue(stream, payload, packet)
   }
 
   protected async writeSubtitlePacket(): Promise<void> {
-    throw new Error('MPEG-TS subtitle support not implemented')
+    throw new Error('MPEG-TS output carries H.264, H.265, AAC and MP3, not subtitles')
+  }
+
+  /** Decode time is the packet's timestamp, presentation time that plus its composition offset, unless the packet gives both. */
+  private enqueue(stream: TsOutputStream, payload: Uint8Array, packet: EncodedPacket): void {
+    const dts = packet.dts ?? packet.timestamp
+    const pts = packet.pts ?? (packet.timestamp + (packet.compositionTimeOffset ?? 0))
+    this.queue.push({ stream, payload, pts: clock90k(pts), dts: clock90k(dts), isKeyframe: packet.isKeyframe })
   }
 
   protected async writeTrailer(): Promise<void> {
-    // Write PAT
-    await this.writePat()
-
-    // Write PMT
-    await this.writePmt()
-
-    // Write all packets
-    for (const packet of this.packets) {
-      await this.writeElementaryPacket(packet)
+    const streams = [...this.outputStreams.values()]
+    const pcrPid = (streams.find(stream => stream.streamId === 0xE0) ?? streams[0])?.pid ?? FIRST_STREAM_PID
+    await this.writeTables(pcrPid)
+    for (const [index, item] of this.queue.entries()) {
+      const carriesPcr = item.stream.pid === pcrPid
+      // The tables again at each keyframe, so a player joining there, or a segment cut there, finds them.
+      if (carriesPcr && item.isKeyframe && index > 0)
+        await this.writeTables(pcrPid)
+      await this.writePes(item, carriesPcr)
     }
+  }
+
+  private async writeTables(pcrPid: number): Promise<void> {
+    await this.writePat()
+    await this.writePmt(pcrPid)
   }
 
   private async writePat(): Promise<void> {
-    const pat = new Uint8Array(TS_PACKET_SIZE)
-    pat[0] = TS_SYNC_BYTE
-    pat[1] = 0x40 // Payload unit start
-    pat[2] = 0x00 // PAT PID = 0
-    pat[3] = 0x10 | (this.getNextContinuityCounter(PAT_PID) & 0x0F)
-
-    // PAT section
-    const patSection = new Uint8Array([
-      0x00, // Pointer field
-      0x00, // Table ID
-      0xB0, 0x0D, // Section length
-      0x00, 0x01, // Transport stream ID
-      0xC1, // Version, current/next
-      0x00, 0x00, // Section number, last section
-      0x00, 0x01, // Program number
-      0xE0 | ((0x1000 >> 8) & 0x1F), 0x1000 & 0xFF, // PMT PID
-    ])
-
-    const crc = this.calculateCrc32(patSection.subarray(1))
-    pat.set(patSection, 4)
-    pat[4 + patSection.length] = (crc >> 24) & 0xFF
-    pat[4 + patSection.length + 1] = (crc >> 16) & 0xFF
-    pat[4 + patSection.length + 2] = (crc >> 8) & 0xFF
-    pat[4 + patSection.length + 3] = crc & 0xFF
-
-    // Fill rest with 0xFF
-    pat.fill(0xFF, 4 + patSection.length + 4)
-
-    await this.writer.writeBytes(pat)
+    const section = [
+      0x00, // table id
+      0xB0, 0x0D, // section length 13
+      0x00, 0x01, // transport stream id
+      0xC1, // version 0, current
+      0x00, 0x00, // section number, last section number
+      0x00, 0x01, // program number 1
+      0xE0 | (PMT_PID >> 8), PMT_PID & 0xFF,
+    ]
+    await this.writeSection(PAT_PID, section)
   }
 
-  private async writePmt(): Promise<void> {
-    const pmt = new Uint8Array(TS_PACKET_SIZE)
-    pmt[0] = TS_SYNC_BYTE
-    pmt[1] = 0x50 // Payload unit start, PMT PID high bits
-    pmt[2] = 0x00 // PMT PID low bits
-    pmt[3] = 0x10 | (this.getNextContinuityCounter(0x1000) & 0x0F)
-
-    const streams: Uint8Array[] = []
-    for (const track of this.tracks) {
-      const pid = track.type === 'video' ? 0x100 : 0x101
-      const streamType = track.type === 'video' ? STREAM_TYPE_H264 : STREAM_TYPE_AAC
-      streams.push(new Uint8Array([
-        streamType,
-        0xE0 | ((pid >> 8) & 0x1F),
-        pid & 0xFF,
-        0xF0, 0x00, // ES info length = 0
-      ]))
-    }
-
-    const streamsData = new Uint8Array(streams.reduce((sum, s) => sum + s.length, 0))
-    let offset = 0
-    for (const s of streams) {
-      streamsData.set(s, offset)
-      offset += s.length
-    }
-
-    const sectionLength = 13 + streamsData.length
-
-    const pmtSection = new Uint8Array([
-      0x00, // Pointer field
-      0x02, // Table ID
-      0xB0 | ((sectionLength >> 8) & 0x0F), sectionLength & 0xFF,
-      0x00, 0x01, // Program number
-      0xC1, // Version, current/next
-      0x00, 0x00, // Section number, last section
-      0xE0 | ((this.pcrPid >> 8) & 0x1F), this.pcrPid & 0xFF, // PCR PID
-      0xF0, 0x00, // Program info length = 0
-    ])
-
-    pmt.set(pmtSection, 4)
-    pmt.set(streamsData, 4 + pmtSection.length)
-
-    const crcStart = 4 + 1 // After pointer field
-    const crcEnd = 4 + pmtSection.length + streamsData.length
-    const crc = this.calculateCrc32(pmt.subarray(crcStart, crcEnd))
-    pmt[crcEnd] = (crc >> 24) & 0xFF
-    pmt[crcEnd + 1] = (crc >> 16) & 0xFF
-    pmt[crcEnd + 2] = (crc >> 8) & 0xFF
-    pmt[crcEnd + 3] = crc & 0xFF
-
-    pmt.fill(0xFF, crcEnd + 4)
-
-    await this.writer.writeBytes(pmt)
+  private async writePmt(pcrPid: number): Promise<void> {
+    const entries: number[] = []
+    for (const stream of this.outputStreams.values())
+      entries.push(stream.streamType, 0xE0 | (stream.pid >> 8), stream.pid & 0xFF, 0xF0, 0x00)
+    const sectionLength = 9 + entries.length + 4
+    const section = [
+      0x02, // table id
+      0xB0 | (sectionLength >> 8), sectionLength & 0xFF,
+      0x00, 0x01, // program number
+      0xC1,
+      0x00, 0x00,
+      0xE0 | (pcrPid >> 8), pcrPid & 0xFF,
+      0xF0, 0x00, // no program descriptors
+      ...entries,
+    ]
+    await this.writeSection(PMT_PID, section)
   }
 
-  private async writeElementaryPacket(packet: { pid: number, data: Uint8Array, pts?: number, dts?: number, isKeyframe: boolean }): Promise<void> {
-    // Create PES packet
-    const pesHeader = this.createPesHeader(packet.pts, packet.dts)
-    const pesData = new Uint8Array(pesHeader.length + packet.data.length)
-    pesData.set(pesHeader, 0)
-    pesData.set(packet.data, pesHeader.length)
+  /** A table section in one TS packet: pointer field, section, CRC-32, then 0xFF to the end. */
+  private async writeSection(pid: number, section: number[]): Promise<void> {
+    const crc = this.calculateCrc32(new Uint8Array(section))
+    const packet = new Uint8Array(TS_PACKET_SIZE).fill(0xFF)
+    packet[0] = TS_SYNC_BYTE
+    packet[1] = 0x40 | (pid >> 8)
+    packet[2] = pid & 0xFF
+    packet[3] = 0x10 | this.getNextContinuityCounter(pid)
+    packet[4] = 0x00 // pointer field
+    packet.set(section, 5)
+    packet.set([(crc >>> 24) & 0xFF, (crc >>> 16) & 0xFF, (crc >>> 8) & 0xFF, crc & 0xFF], 5 + section.length)
+    await this.writer.writeBytes(packet)
+  }
 
-    // Split into TS packets
+  /** One PES packet, split across TS packets: a PCR and the random-access flag in the first, stuffing in the last. */
+  private async writePes(item: TsQueuedPes, carriesPcr: boolean): Promise<void> {
+    const isAudio = item.stream.streamId === 0xC0
+    const header = this.pesHeader(item, isAudio ? item.payload.length : null)
+    const data = concatBytes([header, item.payload])
+    const pid = item.stream.pid
     let offset = 0
     let first = true
-
-    while (offset < pesData.length) {
-      const tsPacket = new Uint8Array(TS_PACKET_SIZE)
-      tsPacket[0] = TS_SYNC_BYTE
-      tsPacket[1] = (first ? 0x40 : 0x00) | ((packet.pid >> 8) & 0x1F)
-      tsPacket[2] = packet.pid & 0xFF
-
-      const payloadSize = Math.min(TS_PACKET_SIZE - 4, pesData.length - offset)
-      const stuffingSize = TS_PACKET_SIZE - 4 - payloadSize
-
-      if (stuffingSize > 0) {
-        // Need adaptation field for stuffing
-        tsPacket[3] = 0x30 | (this.getNextContinuityCounter(packet.pid) & 0x0F)
-        tsPacket[4] = stuffingSize - 1
-        if (stuffingSize > 1) {
-          tsPacket[5] = 0x00 // Adaptation field flags
-          tsPacket.fill(0xFF, 6, 4 + stuffingSize)
+    while (offset < data.length) {
+      const packet = new Uint8Array(TS_PACKET_SIZE)
+      packet[0] = TS_SYNC_BYTE
+      packet[1] = (first ? 0x40 : 0x00) | (pid >> 8)
+      packet[2] = pid & 0xFF
+      // The adaptation field, past its length byte: flags, then the PCR if there is one.
+      const field: number[] = []
+      if (first && (carriesPcr || item.isKeyframe)) {
+        field.push((item.isKeyframe ? 0x40 : 0x00) | (carriesPcr ? 0x10 : 0x00))
+        if (carriesPcr)
+          field.push(...pcrBytes(item.dts))
+      }
+      let hasField = field.length > 0
+      let room = TS_PACKET_SIZE - 4 - (hasField ? 1 + field.length : 0)
+      const remaining = data.length - offset
+      if (remaining < room) {
+        // The last piece: the adaptation field grows to fill the packet.
+        let stuffing = room - remaining
+        if (!hasField) {
+          hasField = true
+          stuffing -= 1 // its length byte
+          if (stuffing > 0) {
+            field.push(0x00) // its flags
+            stuffing -= 1
+          }
         }
-        tsPacket.set(pesData.subarray(offset, offset + payloadSize), 4 + stuffingSize)
+        for (; stuffing > 0; stuffing--) field.push(0xFF)
+        room = remaining
       }
-      else {
-        tsPacket[3] = 0x10 | (this.getNextContinuityCounter(packet.pid) & 0x0F)
-        tsPacket.set(pesData.subarray(offset, offset + payloadSize), 4)
+      packet[3] = (hasField ? 0x30 : 0x10) | this.getNextContinuityCounter(pid)
+      let at = 4
+      if (hasField) {
+        packet[at++] = field.length
+        packet.set(field, at)
+        at += field.length
       }
-
-      await this.writer.writeBytes(tsPacket)
-      offset += payloadSize
+      packet.set(data.subarray(offset, offset + room), at)
+      await this.writer.writeBytes(packet)
+      offset += room
       first = false
     }
   }
 
-  private createPesHeader(pts?: number, dts?: number): Uint8Array {
-    const hasPts = pts !== undefined
-    const hasDts = dts !== undefined && dts !== pts
-
-    let headerLength = 9
-    if (hasPts) headerLength += 5
-    if (hasDts) headerLength += 5
-
-    const header = new Uint8Array(headerLength)
-    header[0] = 0x00
-    header[1] = 0x00
-    header[2] = 0x01
-    header[3] = 0xE0 // Video stream ID
-    header[4] = 0x00 // PES packet length (0 for video)
-    header[5] = 0x00
-    header[6] = 0x80 // Data alignment
-    header[7] = (hasPts ? 0x80 : 0x00) | (hasDts ? 0x40 : 0x00)
-    header[8] = (hasPts ? 5 : 0) + (hasDts ? 5 : 0)
-
-    if (hasPts) {
-      const pts90k = Math.floor(pts! * 90000)
-      header[9] = 0x20 | ((pts90k >> 29) & 0x0E) | 0x01
-      header[10] = (pts90k >> 22) & 0xFF
-      header[11] = ((pts90k >> 14) & 0xFE) | 0x01
-      header[12] = (pts90k >> 7) & 0xFF
-      header[13] = ((pts90k << 1) & 0xFE) | 0x01
-    }
-
-    if (hasDts) {
-      const dts90k = Math.floor(dts! * 90000)
-      const offset = hasPts ? 14 : 9
-      header[offset] = 0x10 | ((dts90k >> 29) & 0x0E) | 0x01
-      header[offset + 1] = (dts90k >> 22) & 0xFF
-      header[offset + 2] = ((dts90k >> 14) & 0xFE) | 0x01
-      header[offset + 3] = (dts90k >> 7) & 0xFF
-      header[offset + 4] = ((dts90k << 1) & 0xFE) | 0x01
-    }
-
+  /** A PES header with the presentation time, and the decode time when it differs. Audio states its length; video may not. */
+  private pesHeader(item: TsQueuedPes, payloadLength: number | null): Uint8Array {
+    const hasDts = item.dts !== item.pts
+    const headerDataLength = hasDts ? 10 : 5
+    const header = new Uint8Array(9 + headerDataLength)
+    const pesLength = payloadLength === null ? 0 : 3 + headerDataLength + payloadLength
+    header.set([0x00, 0x00, 0x01, item.stream.streamId])
+    header[4] = pesLength > 0xFFFF ? 0 : pesLength >> 8
+    header[5] = pesLength > 0xFFFF ? 0 : pesLength & 0xFF
+    header[6] = 0x84 // MPEG-2 PES, data aligned: each PES starts a frame
+    header[7] = hasDts ? 0xC0 : 0x80
+    header[8] = headerDataLength
+    writeClock(header, 9, hasDts ? 0x3 : 0x2, item.pts)
+    if (hasDts)
+      writeClock(header, 14, 0x1, item.dts)
     return header
   }
 
   private getNextContinuityCounter(pid: number): number {
     const current = this.continuityCounters.get(pid) ?? 0
-    const next = (current + 1) & 0x0F
-    this.continuityCounters.set(pid, next)
+    this.continuityCounters.set(pid, (current + 1) & 0x0F)
     return current
   }
 
@@ -841,12 +1068,10 @@ export class TsMuxer extends Muxer {
     let crc = 0xFFFFFFFF
     for (const byte of data) {
       for (let i = 0; i < 8; i++) {
-        if (((crc >> 31) ^ ((byte >> (7 - i)) & 1)) & 1) {
-          crc = (crc << 1) ^ 0x04C11DB7
-        }
-        else {
-          crc = crc << 1
-        }
+        if (((crc >>> 31) ^ ((byte >> (7 - i)) & 1)) & 1)
+          crc = ((crc << 1) ^ 0x04C11DB7) >>> 0
+        else
+          crc = (crc << 1) >>> 0
       }
     }
     return crc >>> 0
