@@ -373,7 +373,6 @@ export class TsDemuxer extends Demuxer {
   private pmts: Map<number, ProgramMapTable> = new Map()
   private streams: Map<number, ElementaryStream> = new Map()
   private currentPacketIndex: Map<number, number> = new Map()
-  private _initialized = false
 
   get formatName(): string {
     return 'mpegts'
@@ -384,11 +383,10 @@ export class TsDemuxer extends Demuxer {
   }
 
   async init(): Promise<void> {
-    if (this._initialized) return
-    this._initialized = true
-
-    await this.parseStream()
-    this.buildTracks()
+    await this.initOnce(async () => {
+      await this.parseStream()
+      this.buildTracks()
+    })
   }
 
   private async parseStream(): Promise<void> {

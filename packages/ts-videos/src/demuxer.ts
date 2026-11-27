@@ -24,6 +24,18 @@ export abstract class Demuxer {
 
   abstract init(): Promise<void>
 
+  private initRun: Promise<void> | null = null
+
+  /**
+   * Runs a format's reading once, however many callers ask and however they
+   * interleave: each waits on the same promise. A read that fails fails every
+   * later call the same way, rather than leaving a demuxer that looks read
+   * but holds nothing. Formats call it from `init`.
+   */
+  protected initOnce(read: () => Promise<void>): Promise<void> {
+    return this.initRun ??= read()
+  }
+
   async getTracks(): Promise<Track[]> {
     if (!this._tracks) {
       await this.init()

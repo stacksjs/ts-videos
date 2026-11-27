@@ -48,7 +48,6 @@ export class Mp4Demuxer extends Demuxer {
   private moovBox: Box | null = null
   private mdatOffset = 0
   private fragmented = false
-  private _initialized = false
   private majorBrand = ''
 
   get formatName(): string {
@@ -104,12 +103,11 @@ export class Mp4Demuxer extends Demuxer {
   }
 
   async init(): Promise<void> {
-    if (this._initialized) return
-    this._initialized = true
-
-    await this.parseTopLevelBoxes()
-    await this.buildTracks()
-    await this.buildSampleTables()
+    await this.initOnce(async () => {
+      await this.parseTopLevelBoxes()
+      await this.buildTracks()
+      await this.buildSampleTables()
+    })
   }
 
   private async parseTopLevelBoxes(): Promise<void> {

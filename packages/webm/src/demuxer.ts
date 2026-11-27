@@ -55,7 +55,6 @@ export class WebmDemuxer extends Demuxer {
   private currentClusterBlocks: BlockInfo[] = []
   private segmentOffset = 0
   private isWebm = false
-  private _initialized = false
 
   get formatName(): string {
     return this.isWebm ? 'webm' : 'mkv'
@@ -94,12 +93,11 @@ export class WebmDemuxer extends Demuxer {
   }
 
   async init(): Promise<void> {
-    if (this._initialized) return
-    this._initialized = true
-
-    await this.parseEbmlHeader()
-    await this.parseSegment()
-    await this.buildTracks()
+    await this.initOnce(async () => {
+      await this.parseEbmlHeader()
+      await this.parseSegment()
+      await this.buildTracks()
+    })
   }
 
   private async parseEbmlHeader(): Promise<void> {
