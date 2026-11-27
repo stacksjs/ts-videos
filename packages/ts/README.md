@@ -26,7 +26,20 @@ await input.close()
 
 ## Write
 
-`TsOutputFormat` writes the packets it is given as they are, so give it what a transport stream carries: H.264 in Annex B form (start codes, with the SPS and PPS before each keyframe) and AAC in ADTS frames, as another MPEG-TS file holds them. It does not yet convert MP4's length-prefixed H.264 or bare AAC frames, and it labels every video track H.264, so copying an MP4 straight into MPEG-TS gives a file players cannot decode.
+```ts
+import { MovInputFormat, Mp4InputFormat } from '@ts-videos/mp4'
+import { TsOutputFormat } from '@ts-videos/ts'
+import { Conversion, createSource, Input, Output } from 'ts-videos'
+
+const input = new Input({ source: createSource('clip.mp4'), formats: [new Mp4InputFormat(), new MovInputFormat()] })
+const output = new Output({ format: new TsOutputFormat() })
+
+const conversion = await Conversion.init({ input, output })
+await Bun.write('clip.ts', await conversion.execute())
+await conversion.close()
+```
+
+It carries H.264, H.265, AAC and MP3, as players and HLS expect them. H.264 and H.265 from an MP4 or MKV are rewritten with start codes, a delimiter before each picture and the parameter sets before each keyframe; AAC gets an ADTS header on each frame. The tables come again before each keyframe, so a segment cut there starts readable. A track added without its decoder record is taken to be in that form already, as another transport stream's packets are. MPEG-TS has nowhere to say how much of the start is encoder priming, so that stays.
 
 The [ts-videos README][ts-videos] covers the rest: remuxing, streaming, metadata and decoding audio.
 
