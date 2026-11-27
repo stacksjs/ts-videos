@@ -60,10 +60,12 @@ export class Input {
       for (const format of this.formats) {
         const canRead = await format.canRead(this.source)
         if (canRead) {
+          const demuxer = format.createDemuxer(this.source)
+          await demuxer.init()
+          // Only once it is read: a caller that finds `_demuxer` set takes it without waiting.
           this._format = format
-          this._demuxer = format.createDemuxer(this.source)
-          await this._demuxer.init()
-          return this._demuxer
+          this._demuxer = demuxer
+          return demuxer
         }
       }
       throw new Error('Input has an unsupported or unrecognizable format')
