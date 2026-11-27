@@ -2,7 +2,7 @@
  * MP4/MOV muxer implementation
  */
 
-import { esdsPayloadFor } from './aac'
+import { audioConfigBox } from './audio-config'
 import { createMp4ChapterAtom } from 'ts-videos/chapters'
 import type { Target } from 'ts-videos/writer'
 import type { VideoTrackConfig, AudioTrackConfig, SubtitleTrackConfig, EncodedPacket } from 'ts-videos/types'
@@ -775,10 +775,10 @@ export class Mp4Muxer extends Muxer {
     let codecBox = 'mp4a'
     if (config.codec === 'opus') codecBox = 'Opus'
     else if (config.codec === 'flac') codecBox = 'fLaC'
+    else if (config.codec === 'alac') codecBox = 'alac'
 
-    // AAC always gets a well-formed esds, built from whatever record the track came with.
-    const codecConfig = config.codec === 'aac' ? esdsPayloadFor(config) : config.codecDescription ?? new Uint8Array(0)
-    const configBoxSize = codecConfig.byteLength > 0 ? 8 + codecConfig.byteLength : 0
+    const configBox = audioConfigBox(config)
+    const configBoxSize = configBox ? 8 + configBox.payload.byteLength : 0
 
     const size = 36 + configBoxSize
 
@@ -799,10 +799,10 @@ export class Mp4Muxer extends Muxer {
     // Rates that do not fit 16 bits (88.2 and 96 kHz) are written as 0, and read from the codec's own record.
     await writer.writeU32BE(config.sampleRate < 65536 ? config.sampleRate * 65536 : 0)
 
-    if (configBoxSize > 0) {
+    if (configBox) {
       await writer.writeU32BE(configBoxSize)
-      await writer.writeFourCC('esds')
-      await writer.writeBytes(codecConfig)
+      await writer.writeFourCC(configBox.type)
+      await writer.writeBytes(configBox.payload)
     }
 
     return writer.getBuffer()

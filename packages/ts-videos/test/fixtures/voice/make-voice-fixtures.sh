@@ -21,3 +21,7 @@ afconvert -f m4af -d aac@48000 -c 2 -b 96000 "$tmp/short.aiff" "$here/voice-aac-
 afconvert -f m4af -d aach@44100 -c 1 -b 32000 "$tmp/short.aiff" "$here/voice-he-aac.m4a"
 afconvert -f WAVE -d LEI16 "$here/voice-aac-lc.m4a" "$here/ref-voice-aac-lc.wav"
 afconvert -f WAVE -d LEI16 "$here/voice-aac-stereo.m4a" "$here/ref-voice-aac-stereo.wav"
+# Lossless in M4A, as Apple writes it: ALAC (Apple Lossless) and FLAC. The
+# MP4 reader hands their decoder records (the `alac` and `dfLa` boxes) on.
+afconvert -f m4af -d alac@16000 -c 1 "$tmp/short.aiff" "$here/voice-alac.m4a"
+afconvert -f m4af -d flac@16000 -c 1 "$tmp/short.aiff" "$here/voice-flac.m4a"

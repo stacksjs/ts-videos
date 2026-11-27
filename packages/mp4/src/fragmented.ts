@@ -3,7 +3,7 @@
  * Supports streaming output with movie fragments (moof + mdat)
  */
 
-import { esdsPayloadFor } from './aac'
+import { audioConfigBox } from './audio-config'
 import type { Target } from 'ts-videos/writer'
 import type { EncodedPacket } from 'ts-videos/types'
 import { Muxer } from 'ts-videos/muxer'
@@ -606,10 +606,10 @@ export class FragmentedMp4Muxer extends Muxer {
     let codecBox = 'mp4a'
     if (config.codec === 'opus') codecBox = 'Opus'
     else if (config.codec === 'flac') codecBox = 'fLaC'
+    else if (config.codec === 'alac') codecBox = 'alac'
 
-    // AAC always gets a well-formed esds, built from whatever record the track came with.
-    const codecConfig = config.codec === 'aac' ? esdsPayloadFor(config) : config.codecDescription ?? new Uint8Array(0)
-    const configBoxSize = codecConfig.byteLength > 0 ? 8 + codecConfig.byteLength : 0
+    const configBox = audioConfigBox(config)
+    const configBoxSize = configBox ? 8 + configBox.payload.byteLength : 0
 
     const size = 36 + configBoxSize
 
@@ -628,10 +628,10 @@ export class FragmentedMp4Muxer extends Muxer {
     await writer.writeU16BE(0) // reserved
     await writer.writeU32BE(config.sampleRate << 16)
 
-    if (configBoxSize > 0) {
+    if (configBox) {
       await writer.writeU32BE(configBoxSize)
-      await writer.writeFourCC('esds')
-      await writer.writeBytes(codecConfig)
+      await writer.writeFourCC(configBox.type)
+      await writer.writeBytes(configBox.payload)
     }
 
     return writer.getBuffer()

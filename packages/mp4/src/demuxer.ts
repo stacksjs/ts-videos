@@ -3,6 +3,7 @@
  */
 
 import { audioSpecificConfigFromEsds } from './aac'
+import { audioFormatFromRecord, audioRecordFrom } from './audio-config'
 import type { Source } from 'ts-videos/reader'
 import type { Track, VideoTrack, AudioTrack, Metadata, EncodedPacket, VideoCodec, AudioCodec, ColorSpace } from 'ts-videos/types'
 import { Demuxer } from 'ts-videos/demuxer'
@@ -328,17 +329,21 @@ export class Mp4Demuxer extends Demuxer {
           ...(this.gapless.samples ? { trimmedDuration: this.gapless.samples / mdhd.timescale } : {}),
         }
       }
+      const codec = this.getAudioCodec(entry.type)
+      const codecDescription = this.extractCodecDescription(entry)
+      // FLAC's and ALAC's own records say what the sound is; the sample entry may not.
+      const format = audioFormatFromRecord(codec, codecDescription)
       const track: AudioTrack = {
         type: 'audio',
         id: tkhd.trackId,
         index,
-        codec: this.getAudioCodec(entry.type),
-        sampleRate: entry.sampleRate,
-        channels: entry.channelCount,
-        bitsPerSample: entry.sampleSize,
+        codec,
+        sampleRate: format?.sampleRate || entry.sampleRate,
+        channels: format?.channels || entry.channelCount,
+        bitsPerSample: format?.bitsPerSample || entry.sampleSize,
         isDefault: (tkhd.flags & 0x1) !== 0,
         language: mdhd.language,
-        codecDescription: this.extractCodecDescription(entry),
+        codecDescription,
         ...edit,
       }
       return track
@@ -560,7 +565,7 @@ export class Mp4Demuxer extends Demuxer {
             const size = view.getUint32(at)
             if (size < 8 || at + size > data.byteLength) break
             const type = String.fromCharCode(data[at + 4], data[at + 5], data[at + 6], data[at + 7])
-            if (type === 'esds') extensions.push({ type, size, offset: wave.offset + 8 + at, data: data.subarray(at + 8, at + size) })
+            if (type === 'esds' || type === 'alac') extensions.push({ type, size, offset: wave.offset + 8 + at, data: data.subarray(at + 8, at + size) })
             at += size
           }
         }
@@ -713,6 +718,10 @@ export class Mp4Demuxer extends Demuxer {
       // Matroska file take, and what the muxers wrap again.
       if (ext.type === 'esds' && ext.data) {
         return audioSpecificConfigFromEsds(ext.data) ?? ext.data
+      }
+      const record = ext.data && audioRecordFrom(ext.type, ext.data)
+      if (record) {
+        return record
       }
     }
     return undefined
