@@ -3,6 +3,7 @@
  */
 
 import { audioConfigBox } from './audio-config'
+import { settleDuration, settleLastDuration } from './sample-durations'
 import { createMp4ChapterAtom } from 'ts-videos/chapters'
 import type { Target } from 'ts-videos/writer'
 import type { VideoTrackConfig, AudioTrackConfig, SubtitleTrackConfig, EncodedPacket } from 'ts-videos/types'
@@ -153,6 +154,7 @@ export class Mp4Muxer extends Muxer {
     const data = this.trackData.get(trackId)
     if (!data) return
 
+    settleDuration(data.samples, packet.timestamp)
     const sample: Mp4Sample = {
       data: packet.data,
       timestamp: packet.timestamp,
@@ -175,6 +177,7 @@ export class Mp4Muxer extends Muxer {
   }
 
   protected async writeTrailer(): Promise<void> {
+    for (const data of this.trackData.values()) settleLastDuration(data.samples)
     if (this.options.fastStart) {
       // Before the index is built: it records where each sample will lie.
       const ordered = this.layOutSamples()

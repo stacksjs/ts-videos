@@ -4,6 +4,7 @@
  */
 
 import { audioConfigBox } from './audio-config'
+import { settleDuration, settleLastDuration } from './sample-durations'
 import type { Target } from 'ts-videos/writer'
 import type { EncodedPacket } from 'ts-videos/types'
 import { Muxer } from 'ts-videos/muxer'
@@ -653,6 +654,8 @@ export class FragmentedMp4Muxer extends Muxer {
     const data = this.trackData.get(trackId)
     if (!data) return
 
+    // Before a flush can write it: the track's previous sample may be waiting on this packet for its length.
+    settleDuration(data.samples, packet.timestamp)
     const hasVideoTrack = [...this.trackData.values()].some(item => item.track.type === 'video')
     const hasQueuedSamples = [...this.trackData.values()].some(item => item.samples.length > 0)
     const reachedBoundary = packet.timestamp - this.fragmentStartTime >= this.options.fragmentDuration
@@ -677,6 +680,7 @@ export class FragmentedMp4Muxer extends Muxer {
    * Flush current fragment to output
    */
   async flushFragment(): Promise<void> {
+    for (const data of this.trackData.values()) settleLastDuration(data.samples)
     // Check if any track has samples
     let hasSamples = false
     for (const data of this.trackData.values()) {
