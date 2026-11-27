@@ -17,6 +17,7 @@
  * the muxers'.
  */
 
+import { parseAacAudioSpecificConfig } from 'ts-videos/codecs'
 import { esdsPayloadFor } from './aac'
 
 const FLAC_MARKER = [0x66, 0x4C, 0x61, 0x43] // "fLaC"
@@ -53,14 +54,27 @@ export function audioRecordFrom(type: string, payload: Uint8Array): Uint8Array |
 }
 
 /**
- * The rate, channel count and bit depth a FLAC or ALAC record states. They
- * outrank the sample entry's: Apple writes ALAC's entry as 2 channels at
- * 44.1 kHz whatever the sound is, and the entry has no room for rates above
+ * What a decoder record states about the sound: rate, channel count and bit
+ * depth for FLAC and ALAC, the channel count for AAC. They outrank the sample
+ * entry's. Apple writes AAC's and ALAC's entries as 2 channels whatever the
+ * sound is, and ALAC's at 44.1 kHz; the entry has no room for rates above
  * 65535 Hz.
  */
-export function audioFormatFromRecord(codec: string, record: Uint8Array | undefined): { sampleRate: number, channels: number, bitsPerSample: number } | undefined {
+export function audioFormatFromRecord(codec: string, record: Uint8Array | undefined): { sampleRate?: number, channels?: number, bitsPerSample?: number } | undefined {
   if (!record)
     return undefined
+  // AAC's rate stays the entry's: with SBR the record names two, the core's and the output's.
+  if (codec === 'aac') {
+    try {
+      const config = parseAacAudioSpecificConfig(record)
+      // Parametric stereo makes two channels of a mono core.
+      const channels = config.psPresentFlag ? 2 : config.channels
+      return channels ? { channels } : undefined
+    }
+    catch {
+      return undefined
+    }
+  }
   if (codec === 'alac' && record.byteLength >= ALAC_CONFIG_LENGTH) {
     const view = new DataView(record.buffer, record.byteOffset, record.byteLength)
     return { sampleRate: view.getUint32(20), channels: record[9], bitsPerSample: record[5] }

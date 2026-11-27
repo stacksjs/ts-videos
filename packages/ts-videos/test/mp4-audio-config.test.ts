@@ -31,6 +31,16 @@ async function remux(track: any, packets: Uint8Array[]): Promise<Uint8Array> {
   return await output.finalize()
 }
 
+describe('AAC in MP4', () => {
+  test('counts channels from the AudioSpecificConfig, not Apple\'s sample entry, which always says two', async () => {
+    // Apple's mono voice note's mp4a entry says 2 channels; its record and afinfo say 1.
+    for (const [name, channels, sampleRate] of [['voice-aac-lc.m4a', 1, 44100], ['voice-he-aac.m4a', 1, 22050], ['voice-aac-stereo.m4a', 2, 48000]] as const) {
+      const { track } = await audioOf(fixture(name))
+      expect(track).toMatchObject({ codec: 'aac', channels, sampleRate })
+    }
+  })
+})
+
 describe('the decoder records of lossless audio in MP4', () => {
   // voice-alac.m4a and voice-flac.m4a are Apple's own encodes (make-voice-fixtures.sh):
   // 16 kHz, mono, 16-bit, 0.83 s.
