@@ -1,10 +1,35 @@
 /* eslint-disable no-console */
 import { CLI } from '@stacksjs/clapp'
 import { version } from '../../../package.json'
-import type { InputFormat } from '../src'
-import { Input, Output, Conversion, createSource, BufferTarget, formatDuration } from '../src'
+import type { AudioCodec, ConversionOptions as AudioConversionOptions, OutputFormat as AudioOutputFormat } from '@ts-audio/core'
+import type { AudioTrack, InputFormat } from '../src'
+import { stat } from 'node:fs/promises'
+import { Conversion as AudioConversion, Input as AudioInput, Output as AudioOutput } from '@ts-audio/core'
+import { Input, Output, Conversion, createSource, BufferTarget, decodeAudio, encodeWav, formatDuration } from '../src'
 
 const cli = new CLI('ts-videos')
+
+/**
+ * The audio-only formats. ts-audio writes them, each from its own package,
+ * which ts-audio installs alongside its core.
+ */
+const AUDIO_OUTPUTS = new Map<string, () => Promise<AudioOutputFormat>>([
+  // @ts-ignore - optional dependency of @ts-audio/core
+  ['mp3', () => import('@ts-audio/mp3').then(module => new module.Mp3OutputFormat())],
+  // @ts-ignore - optional dependency of @ts-audio/core
+  ['wav', () => import('@ts-audio/wav').then(module => new module.WavOutputFormat())],
+  // @ts-ignore - optional dependency of @ts-audio/core
+  ['aac', () => import('@ts-audio/aac').then(module => new module.AacOutputFormat())],
+  // @ts-ignore - optional dependency of @ts-audio/core
+  ['flac', () => import('@ts-audio/flac').then(module => new module.FlacOutputFormat())],
+  // @ts-ignore - optional dependency of @ts-audio/core
+  ['ogg', () => import('@ts-audio/ogg').then(module => new module.OggOutputFormat())],
+  // @ts-ignore - optional dependency of @ts-audio/core
+  ['oga', () => import('@ts-audio/ogg').then(module => new module.OggOutputFormat())],
+])
+
+/** The audio file each codec has of its own, among those ts-audio writes. */
+const OWN_FILE: Partial<Record<string, string>> = { aac: 'aac', mp3: 'mp3', flac: 'flac', opus: 'ogg', vorbis: 'ogg' }
 
 cli
   .command('info <input>', 'Display information about a media file')
@@ -87,10 +112,24 @@ cli
     try {
       console.log(`Converting ${input} to ${output}...`)
 
+      const outputExt = output.split('.').pop()?.toLowerCase() ?? 'mp4'
+
+      if (AUDIO_OUTPUTS.has(outputExt)) {
+        const { audioCodec, audioBitrate, sampleRate, channels, start, end } = options
+        const size = await convertAudio(input, output, {
+          ...(audioCodec ? { audioCodec: audioCodec as AudioConversionOptions['audioCodec'] } : {}),
+          ...(audioBitrate ? { audioBitrate: Number(audioBitrate) * 1000 } : {}),
+          ...(sampleRate ? { sampleRate: Number(sampleRate) } : {}),
+          ...(channels ? { channels: Number(channels) } : {}),
+          ...(start ? { startTime: parseTime(String(start)) } : {}),
+          ...(end ? { endTime: parseTime(String(end)) } : {}),
+        })
+        console.log(`Successfully converted to ${output} (${size} bytes)`)
+        return
+      }
+
       const inputSource = createSource(input)
       const inputFile = new Input({ source: inputSource, formats: await loadInputFormats() })
-
-      const outputExt = output.split('.').pop()?.toLowerCase() ?? 'mp4'
 
       let outputFormat
       switch (outputExt) {
@@ -110,32 +149,6 @@ cli
           // @ts-ignore - optional peer dependency (may or may not be installed depending on workspace state)
           const { MkvOutputFormat } = await import('@ts-videos/webm')
           outputFormat = new MkvOutputFormat()
-          break
-        case 'mp3':
-          // @ts-ignore - optional peer dependency (may or may not be installed depending on workspace state)
-          const { Mp3OutputFormat } = await import('@ts-audio/mp3')
-          outputFormat = new Mp3OutputFormat()
-          break
-        case 'wav':
-          // @ts-ignore - optional peer dependency (may or may not be installed depending on workspace state)
-          const { WavOutputFormat } = await import('@ts-audio/wav')
-          outputFormat = new WavOutputFormat()
-          break
-        case 'aac':
-          // @ts-ignore - optional peer dependency (may or may not be installed depending on workspace state)
-          const { AacOutputFormat } = await import('@ts-audio/aac')
-          outputFormat = new AacOutputFormat()
-          break
-        case 'flac':
-          // @ts-ignore - optional peer dependency (may or may not be installed depending on workspace state)
-          const { FlacOutputFormat } = await import('@ts-audio/flac')
-          outputFormat = new FlacOutputFormat()
-          break
-        case 'ogg':
-        case 'oga':
-          // @ts-ignore - optional peer dependency (may or may not be installed depending on workspace state)
-          const { OggOutputFormat } = await import('@ts-audio/ogg')
-          outputFormat = new OggOutputFormat()
           break
         default:
           throw new Error(`Unsupported output format: ${outputExt}`)
@@ -325,6 +338,61 @@ async function loadInputFormats(): Promise<InputFormat[]> {
     throw new Error('No input formats are installed. Install @ts-videos/mp4 or @ts-videos/webm.')
 
   return formats
+}
+
+/**
+ * Writes audio-only output with ts-audio, which reads audio files itself. A
+ * video container's audio goes to it as a file of its own: its packets as they
+ * are when the output carries its codec, else decoded here (edit list and all)
+ * as WAV for ts-audio to encode. Returns the size of the file written.
+ */
+async function convertAudio(inputPath: string, outputPath: string, options: AudioConversionOptions): Promise<number> {
+  const ext = outputPath.split('.').pop()!.toLowerCase()
+  const output = new AudioOutput({ format: await AUDIO_OUTPUTS.get(ext)!(), target: { type: 'file', path: outputPath } })
+  const formats = await loadInputFormats()
+  const container = createSource(inputPath)
+  const input = new Input({ source: container, formats })
+  let source: string | Uint8Array = inputPath
+  try {
+    if (await someAsync(formats, format => format.canRead(container))) {
+      const track = await input.getPrimaryAudioTrack()
+      if (!track)
+        throw new Error(`${inputPath} has no audio track`)
+      source = await audioFileOf(input, inputPath, track, output.getFormat(), formats)
+    }
+  }
+  finally {
+    await input.close()
+  }
+  const conversion = await AudioConversion.init({ input: new AudioInput({ source }), output, options })
+  await conversion.execute()
+  await conversion.close()
+  return (await stat(outputPath)).size
+}
+
+/** A container's audio track as an audio file: copied if `target` carries its codec, decoded to WAV if not. */
+async function audioFileOf(input: Input, inputPath: string, track: AudioTrack, target: AudioOutputFormat, formats: InputFormat[]): Promise<Uint8Array> {
+  const own = OWN_FILE[track.codec]
+  const codec = track.codec as AudioCodec
+  if (own && target.supportedCodecs.includes(codec)) {
+    const file = new AudioOutput({ format: await AUDIO_OUTPUTS.get(own)!(), target: { type: 'buffer' } })
+    const id = file.addAudioTrack({ codec, sampleRate: track.sampleRate, channels: track.channels, codecDescription: track.codecDescription }).id
+    for await (const packet of input.packets(track.id))
+      await file.writePacket(id, { data: packet.data, timestamp: packet.timestamp, duration: packet.duration, isKeyframe: packet.isKeyframe, trackId: id })
+    return file.finalize()
+  }
+  const decoded = await decodeAudio(inputPath, { formats })
+  const bitDepth = track.bitsPerSample === 24 || track.bitsPerSample === 32 ? track.bitsPerSample : 16
+  return encodeWav(decoded.channels, decoded.sampleRate, { bitDepth })
+}
+
+/** Whether any item passes an asynchronous test, tried one at a time. */
+async function someAsync<T>(items: T[], test: (item: T) => Promise<boolean>): Promise<boolean> {
+  for (const item of items) {
+    if (await test(item))
+      return true
+  }
+  return false
 }
 
 function parseTime(time: string): number {
