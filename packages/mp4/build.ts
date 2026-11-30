@@ -12,6 +12,8 @@ const srcFiles = readdirSync(srcDir)
 
 await build({
   entrypoints: srcFiles,
+  // Bun 1.4 roots a many-entry build at the package, which would put index.js in dist/src/.
+  root: './src',
   outdir: './dist',
   format: 'esm',
   target: 'node',
