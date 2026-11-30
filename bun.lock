@@ -10,14 +10,14 @@
     },
     "packages/mp4": {
       "name": "@ts-videos/mp4",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "peerDependencies": {
         "ts-videos": "workspace:*",
       },
     },
     "packages/ts": {
       "name": "@ts-videos/ts",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "devDependencies": {
         "bun-plugin-dtsx": "^0.11.13",
         "ts-videos": "workspace:*",
@@ -28,16 +28,18 @@
     },
     "packages/ts-videos": {
       "name": "ts-videos",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "bin": {
         "ts-videos": "./dist/bin/cli.js",
       },
       "dependencies": {
+        "@ts-audio/core": "^0.2.0",
         "bunfig": "^0.15.6",
         "ts-gif": "^0.1.6",
       },
       "devDependencies": {
         "@stacksjs/clapp": "^0.2.0",
+        "@ts-audio/mp3": "^0.2.0",
         "better-dx": "^0.2.5",
         "bun-plugin-dtsx": "^0.11.13",
       },
@@ -48,7 +50,7 @@
     },
     "packages/webm": {
       "name": "@ts-videos/webm",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "peerDependencies": {
         "ts-videos": "workspace:*",
       },
@@ -104,6 +106,22 @@
     "@stacksjs/ts-webp": ["@stacksjs/ts-webp@0.1.0", "", {}, "sha512-wWA+HEmRszZg4av8jzSa1l2eDPEu06Cdy/c9gjlP/7rqUb7K5ETzK5rZt9DgDe28treKGy/vGo/1YS4yiUvtUA=="],
 
     "@stacksjs/ts-xml": ["@stacksjs/ts-xml@0.1.0", "", { "bin": { "bin-name": "./dist/bin/cli.js" } }, "sha512-YB7FSlFcPqopUOmjK1Qqr5E6QaarerIFJzWfUXOO/EuR1qX+IRRKxOKbWRmCvN72Mnchz8EfXhlvxEK+Zz/mQQ=="],
+
+    "@ts-audio/aac": ["@ts-audio/aac@0.2.0", "", { "peerDependencies": { "@ts-audio/core": "0.2.0" } }, "sha512-619neXrT5FBi3IbIj+Dcb8Irckej3E4Jlo8G+BkzdWIb5pw49dldr78zbXU/ddQt0lMG0D9dEvGRQlg1gRaKtw=="],
+
+    "@ts-audio/core": ["@ts-audio/core@0.2.0", "", { "optionalDependencies": { "@ts-audio/aac": "0.2.0", "@ts-audio/flac": "0.2.0", "@ts-audio/mp3": "0.2.0", "@ts-audio/ogg": "0.2.0", "@ts-audio/opus": "0.2.0", "@ts-audio/vorbis": "0.2.0", "@ts-audio/wav": "0.2.0" }, "bin": { "ts-audio": "./dist/bin/cli.js" } }, "sha512-O7vn9UgvSBKhNwhrbIVRTZWyT22OwqE1whrO61WgYYxgNUSgmqjD28GGm69+nEJ18KCQBB6PxqqNoMGvq1jwsw=="],
+
+    "@ts-audio/flac": ["@ts-audio/flac@0.2.0", "", { "peerDependencies": { "@ts-audio/core": "0.2.0" } }, "sha512-5Xgs7u1exfm+AYnbqDtd+QEWJ7JbjsjEGNWJ19KAA5Z0J/X281ni7eMwEuQ2WkS0ouCh4dSvUu29Qm5J1bi2Ow=="],
+
+    "@ts-audio/mp3": ["@ts-audio/mp3@0.2.0", "", { "peerDependencies": { "@ts-audio/core": "0.2.0" } }, "sha512-jGoxCIe7stc7gAzqE9to4fU/3zhQHVAIdBf08iekXr2hzxk2Ntxnz7CxAtSgkKiI/QvskoNWyNH1xmAx0eaAgw=="],
+
+    "@ts-audio/ogg": ["@ts-audio/ogg@0.2.0", "", { "peerDependencies": { "@ts-audio/core": "0.2.0" } }, "sha512-1gwvXdqG34t7rEOX81/dwea7fr+oN0SQF4T5IpaV40fvDUWC5Fi+pZrleTIusG/mZbYzklx/n9S8fgzAV2yNbg=="],
+
+    "@ts-audio/opus": ["@ts-audio/opus@0.2.0", "", { "peerDependencies": { "@ts-audio/core": "0.2.0", "@ts-audio/ogg": "0.2.0" } }, "sha512-yG7jL2epwqQpAowBqlx9x7QfOutoo3jhkWrroVVs9Y7Q5UQ6HNbVE4M/3S5D4VFx+uPoJEZZxtquDigTQJuypw=="],
+
+    "@ts-audio/vorbis": ["@ts-audio/vorbis@0.2.0", "", { "peerDependencies": { "@ts-audio/core": "0.2.0", "@ts-audio/ogg": "0.2.0" } }, "sha512-GygGDOJ2oikYU8ALysGvn7Fs4nEw+BPDt30eZJO0dFlGe9Nusp+K5MgRaxGPr6Hw8AbYMLu1QgPjp39V6cCojA=="],
+
+    "@ts-audio/wav": ["@ts-audio/wav@0.2.0", "", { "peerDependencies": { "@ts-audio/core": "0.2.0" } }, "sha512-3wmb4HMDLC0uAOhR6nQRBmm5vYnrjJxww+nYRHG0f7Q1+901LsXIOLlWhok1m9WucA53yAKeG6aY5FLYvZARZw=="],
 
     "@ts-cloud/aws-types": ["@ts-cloud/aws-types@0.5.35", "", {}, "sha512-yZP8SzM3T3Lpm6o6ohEe52vjq8He41Ml+p+keoJcTL+V2TAOxvlWu6QVw7A+XVNXl39eQrDulygIxfcORoeBAw=="],
 

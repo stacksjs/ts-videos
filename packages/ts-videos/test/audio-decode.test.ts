@@ -5,9 +5,7 @@ import {
   decodeAudioToWav,
   decodeWav,
   encodeWav,
-  mixChannels,
   registerAudioDecoder,
-  resampleAudio,
   UnsupportedAudioCodecError,
 } from '../src/audio-decode'
 
@@ -75,103 +73,12 @@ function wav(options: { tag: number, bits: number, channels: number, sampleRate:
 }
 
 describe('WAV', () => {
-  test('reads 16-bit PCM back as it was written', () => {
-    const tone = sine(440, 8000, 0.25)
-    const decoded = decodeWav(encodeWav([tone], 8000))
-    expect(decoded).toMatchObject({ sampleRate: 8000, codec: 'pcm_s16le' })
-    expect(decoded.channels).toHaveLength(1)
-    expect(decoded.channels[0].length).toBe(tone.length)
-    for (let i = 0; i < tone.length; i++) expect(Math.abs(decoded.channels[0][i] - tone[i])).toBeLessThan(1 / 16384)
-  })
-
-  test('reads interleaved float stereo into two channels, past a chunk it does not know', () => {
-    const left = sine(440, 48000, 0.1, 0.25)
-    const right = sine(880, 48000, 0.1, -0.5)
-    const data = new Uint8Array(left.length * 8)
-    const view = new DataView(data.buffer)
-    for (let i = 0; i < left.length; i++) {
-      view.setFloat32(i * 8, left[i], true)
-      view.setFloat32(i * 8 + 4, right[i], true)
-    }
-    const decoded = decodeWav(wav({ tag: 3, bits: 32, channels: 2, sampleRate: 48000, data, extra: [['LIST', 7]] }))
-    expect(decoded).toMatchObject({ sampleRate: 48000, codec: 'pcm_f32le' })
-    expect(Array.from(decoded.channels[0].subarray(0, 50))).toEqual(Array.from(left.subarray(0, 50)))
-    expect(Array.from(decoded.channels[1].subarray(0, 50))).toEqual(Array.from(right.subarray(0, 50)))
-  })
-
-  test('reads 24-bit PCM in an extensible header, negative values included', () => {
-    const values = [0, 1, -1, 8388607, -8388608, 4194304]
-    const data = new Uint8Array(values.length * 3)
-    values.forEach((value, i) => {
-      data[i * 3] = value & 0xFF
-      data[i * 3 + 1] = (value >> 8) & 0xFF
-      data[i * 3 + 2] = (value >> 16) & 0xFF
-    })
-    const decoded = decodeWav(wav({ tag: 1, bits: 24, channels: 1, sampleRate: 44100, data, extensible: true }))
-    expect(decoded.codec).toBe('pcm_s24le')
-    expect(Array.from(decoded.channels[0])).toEqual(values.map(value => value / 8388608))
-  })
-
-  test('reads µ-law and A-law telephone audio', () => {
-    // 0xFF and 0xD5 are silence in µ-law and A-law; 0x80 and 0xAA their loudest positive codes.
-    const mulaw = decodeWav(wav({ tag: 7, bits: 8, channels: 1, sampleRate: 8000, data: new Uint8Array([0xFF, 0x80]) }))
-    const alaw = decodeWav(wav({ tag: 6, bits: 8, channels: 1, sampleRate: 8000, data: new Uint8Array([0xD5, 0xAA]) }))
-    expect(mulaw.channels[0][0]).toBe(0)
-    expect(mulaw.channels[0][1]).toBeCloseTo(32124 / 32768, 4)
-    expect(Math.abs(alaw.channels[0][0])).toBeLessThan(0.001)
-    expect(alaw.channels[0][1]).toBeCloseTo(32256 / 32768, 4)
-  })
-
   test('reads a WAV as Apple writes it, with a padding chunk before the samples', async () => {
     const decoded = await decodeAudio(new Uint8Array(await Bun.file(fixture('voice/speech-s16-22k-mono.wav')).arrayBuffer()))
     expect(decoded).toMatchObject({ sampleRate: 22050, codec: 'pcm_s16le' })
     expect(decoded.channels).toHaveLength(1)
     expect(decoded.duration).toBeCloseTo(101842 / 2 / 22050, 3)
     expect(rms(decoded.channels[0])).toBeGreaterThan(0.01)
-  })
-})
-
-describe('resampling', () => {
-  test('keeps a tone at its frequency and loudness, 48 kHz to 16 kHz', () => {
-    const [out] = resampleAudio([sine(1000, 48000, 1)], 48000, 16000)
-    expect(out.length).toBe(16000)
-    expect(frequencyOf(out, 16000)).toBeCloseTo(1000, -1)
-    expect(rms(out, 1000, 15000)).toBeCloseTo(0.5 / Math.SQRT2, 2)
-  })
-
-  test('keeps a tone at an uneven ratio, 44.1 kHz to 16 kHz', () => {
-    const [out] = resampleAudio([sine(440, 44100, 1)], 44100, 16000)
-    expect(out.length).toBe(16000)
-    expect(frequencyOf(out, 16000)).toBeCloseTo(440, -1)
-    expect(rms(out, 1000, 15000)).toBeCloseTo(0.5 / Math.SQRT2, 2)
-  })
-
-  test('removes a tone above the new Nyquist frequency instead of folding it down', () => {
-    // 12 kHz cannot exist at 16 kHz; without a filter it would come back as 4 kHz.
-    const [out] = resampleAudio([sine(12000, 48000, 1)], 48000, 16000)
-    expect(rms(out, 1000, 15000)).toBeLessThan(0.001)
-  })
-
-  test('handles rates with no small ratio between them', () => {
-    // 16001 shares no factor with 44100 worth a filter per phase: the interpolated table is used.
-    const [out] = resampleAudio([sine(440, 44100, 1)], 44100, 16001)
-    expect(out.length).toBe(16001)
-    expect(frequencyOf(out, 16001)).toBeCloseTo(440, -1)
-    expect(rms(out, 1000, 15000)).toBeCloseTo(0.5 / Math.SQRT2, 2)
-  })
-
-  test('goes up as well as down', () => {
-    const [out] = resampleAudio([sine(300, 8000, 1)], 8000, 16000)
-    expect(out.length).toBe(16000)
-    expect(frequencyOf(out, 16000)).toBeCloseTo(300, -1)
-    expect(rms(out, 1000, 15000)).toBeCloseTo(0.5 / Math.SQRT2, 2)
-  })
-})
-
-describe('mixing', () => {
-  test('mono is the average of the channels', () => {
-    const [mono] = mixChannels([new Float32Array([1, 0.5]), new Float32Array([0, -0.5])], 1)
-    expect(Array.from(mono)).toEqual([0.5, 0])
   })
 })
 

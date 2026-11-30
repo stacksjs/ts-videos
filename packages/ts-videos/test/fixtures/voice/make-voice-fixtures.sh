@@ -2,8 +2,8 @@
 # Rebuilds the voice fixtures with macOS's own speech synthesiser and Apple's
 # audio converter (no ffmpeg): what a voice note from the phone app (AAC in
 # M4A), Safari (AAC) and a plain WAV upload look like to the server.
-# The ref-*.wav files are Apple's own decodes, which the AAC decoder is
-# checked against.
+# The ref-*.wav files are Apple's own decodes, which the decodes through the
+# containers read here (ts-audio does the decoding) are checked against.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -25,3 +25,8 @@ afconvert -f WAVE -d LEI16 "$here/voice-aac-stereo.m4a" "$here/ref-voice-aac-ste
 # MP4 reader hands their decoder records (the `alac` and `dfLa` boxes) on.
 afconvert -f m4af -d alac@16000 -c 1 "$tmp/short.aiff" "$here/voice-alac.m4a"
 afconvert -f m4af -d flac@16000 -c 1 "$tmp/short.aiff" "$here/voice-flac.m4a"
+afconvert -f WAVE -d LEI16 "$here/voice-flac.m4a" "$here/ref-voice-flac.wav"
+# An MP3 as LAME writes it (brew install lame), whose frames the Matroska test carries.
+afconvert -f WAVE -d LEI16@44100 -c 1 "$tmp/short.aiff" "$tmp/short44.wav"
+lame --quiet -m m -b 64 "$tmp/short44.wav" "$here/voice-mp3-mono.mp3"
+# voice-opus-celt.webm comes from make-opus-fixtures.ts.

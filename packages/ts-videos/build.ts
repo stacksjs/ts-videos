@@ -20,7 +20,8 @@ await Bun.build({
   target: 'node',
   minify: true,
   splitting: true,
-  external: ['ts-gif', 'bunfig'],
+  // ts-audio decodes; it stays a dependency rather than a copy inside ts-videos.
+  external: ['ts-gif', 'bunfig', '@ts-audio/*'],
   plugins: [dts()],
 })
 
@@ -31,7 +32,8 @@ await Bun.build({
   format: 'esm',
   target: 'node',
   minify: true,
-  external: ['ts-gif', 'bunfig'],
+  // ts-audio decodes; it stays a dependency rather than a copy inside ts-videos.
+  external: ['ts-gif', 'bunfig', '@ts-audio/*'],
 })
 
 // Add shebang to CLI

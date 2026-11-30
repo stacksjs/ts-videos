@@ -1,18 +1,15 @@
 /**
- * Rebuilds the Opus voice fixtures with macOS's own speech synthesiser and
- * Apple's Opus encoder (afconvert, no ffmpeg), repackaged the ways Opus voice
- * notes arrive: Ogg Opus (Firefox's recordings, WhatsApp's voice notes) and
- * WebM (Chrome's MediaRecorder). The ref-*.wav files are Apple's decodes.
- *
- * At 12 kbit/s the encoder makes SILK frames, at 20 kbit/s hybrid frames and
- * at 64 kbit/s CELT frames: the three Opus modes.
+ * Rebuilds the Opus voice fixture with macOS's own speech synthesiser and
+ * Apple's Opus encoder (afconvert, no ffmpeg), packed the way Chrome's
+ * MediaRecorder packs it: CELT frames (64 kbit/s) in WebM. ref-voice-opus-celt.wav
+ * is Apple's decode. The Ogg and SILK/hybrid fixtures live with the decoder,
+ * in ts-audio.
  *
  *   bun test/fixtures/voice/make-opus-fixtures.ts
  */
 
 import { WebmOutputFormat } from '@ts-videos/webm'
 import { Output } from '../../../src/output'
-import { opusFrameSamples, parseOpusPacket } from '../../../src/opus/opus-decoder'
 
 const here = new URL('.', import.meta.url).pathname
 
@@ -73,55 +70,13 @@ function opusHead(channels: number, preSkip: number): Uint8Array {
   return head
 }
 
+/** A packet's samples at 48 kHz, from its TOC byte and frame count (RFC 6716, section 3.1). */
 function packetSamples(packet: Uint8Array): number {
-  return opusFrameSamples(packet[0]) * parseOpusPacket(packet).frames.length
-}
-
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256)
-  for (let i = 0; i < 256; i++) {
-    let r = i << 24
-    for (let j = 0; j < 8; j++) r = r & 0x80000000 ? (r << 1) ^ 0x04C11DB7 : r << 1
-    table[i] = r >>> 0
-  }
-  return table
-})()
-
-function oggPage(packet: Uint8Array, granule: number, sequence: number, headerType: number): Uint8Array {
-  const lacing: number[] = []
-  let left = packet.length
-  while (left >= 255) {
-    lacing.push(255)
-    left -= 255
-  }
-  lacing.push(left)
-  const page = new Uint8Array(27 + lacing.length + packet.length)
-  const view = new DataView(page.buffer)
-  page.set(new TextEncoder().encode('OggS'))
-  page[5] = headerType
-  view.setBigInt64(6, BigInt(granule), true)
-  view.setUint32(14, 0x564F4943, true)
-  view.setUint32(18, sequence, true)
-  page[26] = lacing.length
-  page.set(lacing, 27)
-  page.set(packet, 27 + lacing.length)
-  let crc = 0
-  for (const byte of page) crc = ((crc << 8) ^ CRC_TABLE[((crc >>> 24) ^ byte) & 0xFF]) >>> 0
-  view.setUint32(22, crc, true)
-  return page
-}
-
-async function writeOgg(name: string, caf: Awaited<ReturnType<typeof readCaf>>): Promise<void> {
-  const tags = new Uint8Array([...new TextEncoder().encode('OpusTags'), 8, 0, 0, 0, ...new TextEncoder().encode('ts-video'), 0, 0, 0, 0])
-  const pages = [oggPage(opusHead(caf.channels, caf.priming), 0, 0, 0x02), oggPage(tags, 0, 1, 0)]
-  let granule = 0
-  caf.packets.forEach((packet, i) => {
-    granule += packetSamples(packet)
-    const last = i === caf.packets.length - 1
-    // The last page's granule position ends the stream where the sound ends.
-    pages.push(oggPage(packet, last ? caf.priming + caf.valid : granule, i + 2, last ? 0x04 : 0))
-  })
-  await Bun.write(here + name, new Blob(pages as Uint8Array<ArrayBuffer>[]))
+  const config = packet[0] >> 3
+  const milliseconds = config < 12 ? [10, 20, 40, 60][config % 4] : config < 16 ? [10, 20][config % 2] : [2.5, 5, 10, 20][config % 4]
+  const code = packet[0] & 0x03
+  const frames = code === 0 ? 1 : code < 3 ? 2 : packet[1] & 0x3F
+  return milliseconds * 48 * frames
 }
 
 async function writeWebm(name: string, caf: Awaited<ReturnType<typeof readCaf>>): Promise<void> {
@@ -140,16 +95,10 @@ async function main(): Promise<void> {
   const tmp = (await Bun.$`mktemp -d`.text()).trim()
   await run('say', '-o', `${tmp}/speech.aiff`, 'Knee is fine.')
   await run('afconvert', '-f', 'WAVE', '-d', 'LEI16@48000', '-c', '1', `${tmp}/speech.aiff`, `${tmp}/speech.wav`)
-  for (const [kind, bitrate] of [['silk', 12000], ['hybrid', 20000], ['celt', 64000]] as const) {
-    const caf = `${tmp}/${kind}.caf`
-    await run('afconvert', '-f', 'caff', '-d', 'opus', '-b', String(bitrate), `${tmp}/speech.wav`, caf)
-    await run('afconvert', '-f', 'WAVE', '-d', 'LEI16', caf, `${here}ref-voice-opus-${kind}.wav`)
-    const packets = await readCaf(caf)
-    if (kind === 'celt')
-      await writeWebm(`voice-opus-${kind}.webm`, packets)
-    else
-      await writeOgg(`voice-opus-${kind}.opus`, packets)
-  }
+  const caf = `${tmp}/celt.caf`
+  await run('afconvert', '-f', 'caff', '-d', 'opus', '-b', '64000', `${tmp}/speech.wav`, caf)
+  await run('afconvert', '-f', 'WAVE', '-d', 'LEI16', caf, `${here}ref-voice-opus-celt.wav`)
+  await writeWebm('voice-opus-celt.webm', await readCaf(caf))
   await run('rm', '-rf', tmp)
 }
 

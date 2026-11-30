@@ -22,7 +22,7 @@ ts-videos reads, inspects and rewrites audio and video containers in plain TypeS
 - **Metadata**: chapters, cover art, ID3, Vorbis comments, MP4 and Matroska tags
 - **Codec parsing**: H.264, H.265 and AAC configuration records, codec strings for `MediaSource` and HLS
 - **Colour and HDR**: HDR10, HLG and Dolby Vision detection, tone mapping and gamut conversion
-- **Decode audio**: AAC (M4A), Opus (Ogg, WebM), MP3 and WAV to samples, or to the 16 kHz mono WAV speech-to-text takes, on the server too
+- **Decode audio**: AAC (M4A), Opus (Ogg, WebM), MP3 and WAV to samples, or to the 16 kHz mono WAV speech-to-text takes, on the server too, with [ts-audio][ts-audio] doing the decoding
 - **Audio**: loudness (EBU R128), waveforms and audio analysis
 - **CLI**: `info`, `convert` and `extract` from the terminal
 
@@ -120,7 +120,7 @@ async function prepare(file: File): Promise<Blob> {
 
 ### Decode audio
 
-`decodeAudioToWav` turns a voice note into what a speech-to-text service takes: a 16-bit WAV, 16 kHz mono unless asked otherwise. It reads the phone app's and Safari's M4A (AAC), Chrome's WebM and Firefox's and WhatsApp's Ogg (Opus), MP3 and WAV, all in TypeScript.
+`decodeAudioToWav` turns a voice note into what a speech-to-text service takes: a 16-bit WAV, 16 kHz mono unless asked otherwise. [ts-audio][ts-audio] does the decoding, in TypeScript. ts-videos reads the containers it doesn't (the phone app's and Safari's M4A, Chrome's WebM, Matroska and MPEG-TS) and hands it their audio. Audio files, such as Firefox's and WhatsApp's Ogg, MP3 and WAV, go to ts-audio whole.
 
 ```ts
 import { decodeAudio, decodeAudioToWav } from 'ts-videos'
@@ -131,7 +131,7 @@ const wav = await decodeAudioToWav(upload, { maxBytes: 12 * 1024 * 1024, maxDura
 const { sampleRate, channels } = await decodeAudio('interview.mp3') // one Float32Array per channel
 ```
 
-The decoders cover AAC-LC (and the AAC-LC core of HE-AAC), Opus in all three modes, MP3 (MPEG-1, MPEG-2 and MPEG 2.5 Layer III) and PCM. The encoder's delay and padding are trimmed when the file records them, so the samples start and end where the sound does. Other codecs, such as Vorbis and FLAC, throw `UnsupportedAudioCodecError`; `registerAudioDecoder` adds one. Audio over `maxDurationSeconds` throws `AudioTooLongError` as soon as the decoded part is longer.
+ts-audio decodes AAC-LC (and the AAC-LC core of HE-AAC), Opus in all three modes, MP3 and PCM; its README lists the rest. The encoder's delay and padding are trimmed when the file or container records them, so the samples start and end where the sound does. A codec it has no decoder for throws `UnsupportedAudioCodecError`; `registerAudioDecoder` adds one, for files and containers alike. Audio over `maxDurationSeconds` throws `AudioTooLongError` as soon as the decoded part is longer.
 
 ### Subtitles
 
@@ -236,6 +236,7 @@ Made with 💙
 [codecov-href]: https://codecov.io/gh/stacksjs/ts-videos -->
 [commitizen-friendly]: https://img.shields.io/badge/commitizen-friendly-brightgreen.svg
 [releases]: https://github.com/stacksjs/ts-videos/releases
+[ts-audio]: https://github.com/stacksjs/ts-audio
 [contributing-guide]: https://github.com/stacksjs/contributing
 [discussions-on-github]: https://github.com/stacksjs/stacks/discussions
 [join-the-stacks-discord-server]: https://stacksjs.com/discord
