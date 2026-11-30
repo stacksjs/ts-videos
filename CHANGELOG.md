@@ -1,5 +1,37 @@
 # Changelog
 
+[Compare changes](https://github.com/stacksjs/ts-videos/compare/v0.4.0...v0.5.0)
+
+## 🚀 Features
+
+- **audio**: decode with ts-audio rather than copies of its decoders ([6b3bdda](https://github.com/stacksjs/ts-videos/commit/6b3bdda)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+- **mp4**: carry FLAC, ALAC and Opus decoder records in and out of MP4 ([429ecfe](https://github.com/stacksjs/ts-videos/commit/429ecfe)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+
+## 🐛 Bug Fixes
+
+- **cli**: write audio-only output with ts-audio ([48b65cb](https://github.com/stacksjs/ts-videos/commit/48b65cb)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+- **mp4**: build index.js into dist/ under Bun 1.4 ([5d4efd0](https://github.com/stacksjs/ts-videos/commit/5d4efd0)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+- **demuxer**: read a file once however init is called, and keep a failure ([3326d08](https://github.com/stacksjs/ts-videos/commit/3326d08)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+- **ts**: write MPEG-TS that players decode, and read its audio as written ([6af6225](https://github.com/stacksjs/ts-videos/commit/6af6225)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+- **input**: hand out a demuxer only once it has read the file ([e303ef8](https://github.com/stacksjs/ts-videos/commit/e303ef8)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+- **ts**: read an H.264 or H.265 track's picture size from its SPS ([d8a1850](https://github.com/stacksjs/ts-videos/commit/d8a1850)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+- **mp4**: give packets that come without a duration the time to the next ([8dc6256](https://github.com/stacksjs/ts-videos/commit/8dc6256)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+- **mp4**: count an AAC track's channels from its AudioSpecificConfig ([2147e9c](https://github.com/stacksjs/ts-videos/commit/2147e9c)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+
+## 📚 Documentation
+
+- **ts**: show MP4 to MPEG-TS again, now that it plays ([9d9e631](https://github.com/stacksjs/ts-videos/commit/9d9e631)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+- **ts**: say what the MPEG-TS writer expects instead of showing MP4 to TS ([785805a](https://github.com/stacksjs/ts-videos/commit/785805a)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+- add the READMEs the mp4, webm and ts packages list in their files ([928329f](https://github.com/stacksjs/ts-videos/commit/928329f)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+
+## 🧹 Chores
+
+- release v0.5.0 ([2b3f0d9](https://github.com/stacksjs/ts-videos/commit/2b3f0d9)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+
+## Contributors
+
+- _glennmichael123 <gtorregosa@gmail.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-videos/compare/v0.3.1...v0.4.0)
 
 ## 🚀 Features
