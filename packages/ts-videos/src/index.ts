@@ -21,7 +21,19 @@ export type { Target } from './writer'
 export { BitstreamReader, BitstreamWriter, removeEmulationPreventionBytes, addEmulationPreventionBytes } from './bitstream'
 
 // Source implementations
-export { BufferSource, BlobSource, FileSource, UrlSource, StreamSource, createSource } from './source'
+export { BufferSource, BlobSource, FileSource, UrlSource, StreamSource, GuardedSource, createSource } from './source'
+export type { CreateSourceOptions } from './source'
+
+// Container sanity inspection and pre-demux scanning
+export { createZavScanner, detectEmbeddedPayloads, inspect, inspectMedia, runPreDecodeScan } from './inspect'
+export type {
+  EmbeddedPayloadType,
+  MediaContainerFormat,
+  MediaInspection,
+  PreDecodeScanner,
+  PreDecodeScanVerdict,
+  ZavEngineLike,
+} from './inspect'
 
 // Target implementations
 export { BufferTarget, FileTarget, StreamTarget, NullTarget, CallbackTarget, createTarget } from './target'
