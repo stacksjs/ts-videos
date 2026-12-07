@@ -1,5 +1,19 @@
 # Changelog
 
+[Compare changes](https://github.com/stacksjs/ts-videos/compare/v0.5.0...v0.5.1)
+
+## 🚀 Features
+
+- **source**: add container sanity checks and optional scan hook ([84e5cf5](https://github.com/stacksjs/ts-videos/commit/84e5cf5)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🧹 Chores
+
+- release v0.5.1 ([6994e3e](https://github.com/stacksjs/ts-videos/commit/6994e3e)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-videos/compare/v0.4.0...v0.5.0)
 
 ## 🚀 Features
