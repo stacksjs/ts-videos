@@ -37,6 +37,22 @@ interface ClusterInfo {
   timestamp: number
 }
 
+/**
+ * The elements that sit directly in a Segment. A Cluster written live, as a
+ * browser's MediaRecorder writes them, has an unknown size: it ends where the
+ * next of these begins.
+ */
+const SEGMENT_CHILDREN = new Set<number>([
+  EBML_IDS.SeekHead, EBML_IDS.Info, EBML_IDS.Tracks, EBML_IDS.Cluster, EBML_IDS.Cues,
+  EBML_IDS.Chapters, EBML_IDS.Tags, EBML_IDS.Attachments, EBML_IDS.EBML, EBML_IDS.Segment,
+])
+
+/** How long a track's frames last: the usual step between its block times, in order. */
+function frameLengthOf(sortedTimes: number[]): number {
+  const steps = sortedTimes.slice(1).map((time, i) => time - sortedTimes[i]).filter(step => step > 0).sort((a, b) => a - b)
+  return steps.length === 0 ? 0 : steps[Math.floor(steps.length / 2)]
+}
+
 interface BlockInfo {
   trackNumber: number
   timestamp: number
@@ -47,7 +63,8 @@ interface BlockInfo {
 
 export class WebmDemuxer extends Demuxer {
   private timestampScale = 1000000
-  private duration = 0
+  /** The Segment's length in timestamp units, from Info; a live recording has none. */
+  private duration: number | undefined
   private trackInfos: TrackInfo[] = []
   private clusters: ClusterInfo[] = []
   private currentClusterIndex = 0
@@ -96,6 +113,8 @@ export class WebmDemuxer extends Demuxer {
     await this.initOnce(async () => {
       await this.parseEbmlHeader()
       await this.parseSegment()
+      if (!this.duration)
+        this.duration = await this.endOfLastBlock()
       await this.buildTracks()
     })
   }
@@ -152,11 +171,8 @@ export class WebmDemuxer extends Demuxer {
         await this.parseTracks(element.size)
       }
       else if (element.id === EBML_IDS.Cluster) {
-        this.clusters.push({
-          offset: elementStart,
-          timestamp: 0,
-        })
-        await this.reader.skip(element.size)
+        const timestamp = await this.scanCluster(element.unknown ? null : this.reader.position + element.size)
+        this.clusters.push({ offset: elementStart, timestamp })
       }
       else if (element.id === EBML_IDS.Cues) {
         await this.reader.skip(element.size)
@@ -168,6 +184,55 @@ export class WebmDemuxer extends Demuxer {
         await this.reader.skip(element.size)
       }
     }
+  }
+
+  /**
+   * A Cluster's timestamp, leaving the reader at the Cluster's end. One of
+   * unknown size is walked child by child to the next element of the Segment.
+   */
+  private async scanCluster(end: number | null): Promise<number> {
+    let timestamp = 0
+    while (end === null || this.reader.position < end) {
+      const childStart = this.reader.position
+      const child = await this.readEbmlElement()
+      if (!child) break
+      if (end === null && SEGMENT_CHILDREN.has(child.id)) {
+        this.reader.position = childStart
+        break
+      }
+      if (child.id === EBML_IDS.Timestamp) {
+        const data = await this.reader.readBytes(child.size)
+        if (data) timestamp = readEbmlUint(data)
+        // A Cluster's timestamp comes first; the rest of a sized one need not be read.
+        if (end !== null) break
+      }
+      else {
+        await this.reader.skip(child.size)
+      }
+    }
+    if (end !== null) this.reader.position = end
+    return timestamp
+  }
+
+  /**
+   * Where the last block ends, in timestamp units: for a recording written live,
+   * which gives no Duration. Each block lasts its BlockDuration, else its
+   * track's DefaultDuration, else the usual step between the track's blocks.
+   */
+  private async endOfLastBlock(): Promise<number> {
+    for (let index = this.clusters.length - 1; index >= 0; index--) {
+      const blocks = await this.readClusterBlocks(index)
+      if (blocks.length === 0) continue
+      let end = 0
+      for (const trackNumber of new Set(blocks.map(block => block.trackNumber))) {
+        const own = blocks.filter(block => block.trackNumber === trackNumber)
+        const defaultDuration = this.trackInfos.find(info => info.id === trackNumber)?.defaultDuration
+        const step = defaultDuration ? defaultDuration / this.timestampScale : frameLengthOf(own.map(block => block.timestamp).sort((a, b) => a - b))
+        for (const block of own) end = Math.max(end, block.timestamp + (block.duration ?? step))
+      }
+      return end
+    }
+    return 0
   }
 
   private async readEbmlElement(): Promise<{ id: number, size: number, unknown: boolean } | null> {
@@ -207,12 +272,15 @@ export class WebmDemuxer extends Demuxer {
     if (!sizeBytes) return null
 
     let size = sizeBytes[0] & (mask - 1)
+    let allOnes = size === mask - 1
     for (let i = 1; i < sizeLength; i++) {
       size = size * 256 + sizeBytes[i]
+      if (sizeBytes[i] !== 0xFF) allOnes = false
     }
 
-    const maxValues = [0x7F, 0x3FFF, 0x1FFFFF, 0x0FFFFFFF]
-    const unknown = sizeLength <= 4 && size === maxValues[sizeLength - 1]
+    // Every bit of the value set means "unknown", at any length: a live writer
+    // such as a browser's MediaRecorder gives the Segment and each Cluster eight.
+    const unknown = allOnes
 
     return { id, size, unknown }
   }
@@ -435,7 +503,7 @@ export class WebmDemuxer extends Demuxer {
       }
     }
 
-    this._duration = this.duration * this.timestampScale / 1000000000
+    this._duration = (this.duration ?? 0) * this.timestampScale / 1000000000
     this._metadata = {}
   }
 
@@ -513,27 +581,29 @@ export class WebmDemuxer extends Demuxer {
         return null
       }
 
-      await this.loadCluster(this.currentClusterIndex)
+      this.currentClusterBlocks = await this.readClusterBlocks(this.currentClusterIndex)
       this.currentClusterIndex++
       this.currentBlockIndex = 0
     }
   }
 
-  private async loadCluster(index: number): Promise<void> {
+  private async readClusterBlocks(index: number): Promise<BlockInfo[]> {
     const cluster = this.clusters[index]
     this.reader.position = cluster.offset
 
     const element = await this.readEbmlElement()
-    if (!element || element.id !== EBML_IDS.Cluster) return
+    if (!element || element.id !== EBML_IDS.Cluster) return []
 
-    const clusterEnd = this.reader.position + element.size
+    const clusterEnd = element.unknown ? Number.POSITIVE_INFINITY : this.reader.position + element.size
     let clusterTimestamp = 0
 
-    this.currentClusterBlocks = []
+    const blocks: BlockInfo[] = []
 
     while (this.reader.position < clusterEnd) {
       const childElement = await this.readEbmlElement()
       if (!childElement) break
+      // A Cluster of unknown size ends at the next element of the Segment.
+      if (element.unknown && SEGMENT_CHILDREN.has(childElement.id)) break
 
       if (childElement.id === EBML_IDS.Timestamp) {
         const data = await this.reader.readBytes(childElement.size)
@@ -546,7 +616,7 @@ export class WebmDemuxer extends Demuxer {
         const data = await this.reader.readBytes(childElement.size)
         if (data) {
           const block = this.parseSimpleBlock(data, clusterTimestamp)
-          if (block) this.currentClusterBlocks.push(block)
+          if (block) blocks.push(block)
         }
       }
       else if (childElement.id === EBML_IDS.BlockGroup) {
@@ -574,7 +644,7 @@ export class WebmDemuxer extends Demuxer {
           const block = this.parseBlock(blockData, clusterTimestamp, false)
           if (block) {
             block.duration = blockDuration
-            this.currentClusterBlocks.push(block)
+            blocks.push(block)
           }
         }
       }
@@ -582,6 +652,8 @@ export class WebmDemuxer extends Demuxer {
         await this.reader.skip(childElement.size)
       }
     }
+
+    return blocks
   }
 
   private parseSimpleBlock(data: Uint8Array, clusterTimestamp: number): BlockInfo | null {

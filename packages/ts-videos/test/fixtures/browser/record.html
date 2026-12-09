@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MediaRecorder fixture</title>
+<button id="go">Record</button>
+<pre id="log"></pre>
+<script>
+const log = (...a) => { document.getElementById('log').textContent += a.join(' ') + '\n' }
+
+async function record(name, withVideo) {
+  const audio = new AudioContext({ sampleRate: 48000 })
+  await audio.resume()
+  const tone = audio.createOscillator()
+  tone.frequency.value = 440
+  const gain = audio.createGain()
+  gain.gain.value = 0.2
+  const sink = audio.createMediaStreamDestination()
+  tone.connect(gain).connect(sink)
+  tone.start()
+  const tracks = [...sink.stream.getAudioTracks()]
+  let timer
+  if (withVideo) {
+    const canvas = document.createElement('canvas')
+    canvas.width = 160
+    canvas.height = 90
+    const g = canvas.getContext('2d')
+    let frame = 0
+    timer = setInterval(() => {
+      g.fillStyle = `hsl(${(frame * 12) % 360} 70% 50%)`
+      g.fillRect(0, 0, 160, 90)
+      g.fillStyle = '#fff'
+      g.fillText(String(frame++), 10, 50)
+    }, 1000 / 30)
+    tracks.push(...canvas.captureStream(30).getVideoTracks())
+  }
+  const mimeType = withVideo ? 'video/webm;codecs=vp8,opus' : 'audio/webm;codecs=opus'
+  const recorder = new MediaRecorder(new MediaStream(tracks), { mimeType })
+  const chunks = []
+  recorder.ondataavailable = e => chunks.push(e.data)
+  const stopped = new Promise(resolve => { recorder.onstop = resolve })
+  recorder.start(1000)
+  await new Promise(resolve => setTimeout(resolve, 5000))
+  recorder.stop()
+  await stopped
+  clearInterval(timer)
+  tone.stop()
+  await audio.close()
+  const blob = new Blob(chunks, { type: mimeType })
+  await fetch(`/upload?name=${name}`, { method: 'POST', body: blob })
+  log(name, mimeType, blob.size, 'bytes', navigator.userAgent)
+}
+
+document.getElementById('go').onclick = async () => {
+  await record('mediarecorder-opus', false)
+  await record('mediarecorder-vp8-opus', true)
+  log('done')
+}
+</script>
