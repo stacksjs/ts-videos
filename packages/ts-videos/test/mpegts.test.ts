@@ -94,10 +94,10 @@ describe('writing MPEG-TS from MP4', () => {
         if (packet.isKeyframe)
           expect(types.slice(1, 3)).toEqual([7, 8])
       }
-      // Presentation times as the MP4's: its decode times plus composition offsets.
+      // Presentation times as the MP4's, its decode times plus composition offsets, counted from the stream's start.
       const expected = mp4.packets.map(packet => packet.timestamp + packet.compositionTimeOffset).sort((a, b) => a - b)
       const actual = ts.packets.map(packet => packet.timestamp).sort((a, b) => a - b)
-      expect(actual).toEqual(expected.map(time => expect.closeTo(time, 4)))
+      expect(actual.map(time => time - actual[0])).toEqual(expected.map(time => expect.closeTo(time - expected[0], 4)))
     }
   })
 
@@ -160,5 +160,70 @@ describe('reading MPEG-TS audio', () => {
     const read = await primaryTrack(await packed.finalize(), [new TsInputFormat()], 'audio')
     expect(read.packets.map(packet => packet.data)).toEqual(adts.map(packet => packet.data))
     read.packets.forEach((packet, i) => expect(packet.timestamp).toBeCloseTo(adts[0].timestamp + i * 1024 / 44100, 4))
+  })
+})
+
+/** landscape.mp4 copied into MPEG-TS with every clock moved to begin at `start` seconds, as broadcast and HLS streams begin. */
+async function transportStreamStartingAt(start: number): Promise<Uint8Array> {
+  const input = new Input({ source: createSource(fixture('landscape.mp4')), formats: [new Mp4InputFormat()] })
+  const output = new Output(new TsOutputFormat())
+  try {
+    const tracks = await input.getTracks()
+    const ids = new Map(tracks.map(track => [track.id, track.type === 'video'
+      ? output.addVideoTrack({ codec: track.codec, width: track.width, height: track.height, codecDescription: track.codecDescription }).id
+      : output.addAudioTrack({ codec: (track as any).codec, sampleRate: (track as any).sampleRate, channels: (track as any).channels, codecDescription: track.codecDescription }).id]))
+    for (const track of tracks) {
+      for await (const packet of input.packets(track.id)) {
+        const dts = start + packet.timestamp
+        await output.writePacket(ids.get(track.id)!, { ...packet, data: packet.data.slice(), dts, pts: dts + (packet.compositionTimeOffset ?? 0) })
+      }
+    }
+  }
+  finally {
+    await input.close()
+  }
+  return await output.finalize()
+}
+
+describe('timing MPEG-TS', () => {
+  // The sound starts at 0; the last picture shows at 2.033 s, for 1/30 s.
+  const length = 2.033 + 1 / 30
+  // A clock of 33 bits at 90 kHz goes round after 26.5 hours; a long broadcast capture crosses it.
+  const beforeTheWrap = 2 ** 33 / 90000 - 1
+  // Three and a third hours in, at 2^30 ticks, the clock starts on its top three bits.
+  const intoTheTopBits = 2 ** 30 / 90000 - 1
+
+  test('measures a stream from its first timestamp, wherever its clock starts', async () => {
+    for (const start of [0, 10, intoTheTopBits, beforeTheWrap]) {
+      const input = new Input({ source: createSource(await transportStreamStartingAt(start)), formats: [new TsInputFormat()] })
+      try {
+        expect(await input.getDuration()).toBeCloseTo(length, 2)
+        const first = async (type: 'audio' | 'video'): Promise<number> => {
+          const track = type === 'audio' ? (await input.getPrimaryAudioTrack())! : (await input.getPrimaryVideoTrack())!
+          return (await input.packets(track.id).next()).value!.timestamp
+        }
+        // Times run from the start of the stream, as the duration does, whatever the clock read.
+        expect(await first('audio')).toBeCloseTo(0, 4)
+        expect(await first('video')).toBeCloseTo(2 / 30, 4)
+      }
+      finally {
+        await input.close()
+      }
+    }
+  })
+
+  test('trims a stream that starts late from its own start', async () => {
+    const input = new Input({ source: createSource(await transportStreamStartingAt(10)), formats: [new TsInputFormat()] })
+    const conversion = await Conversion.init({ input, output: new Output({ format: new TsOutputFormat() }), options: { startTime: 1, endTime: 1.5 } })
+    const trimmed = await conversion.execute()
+    await conversion.close()
+
+    const read = new Input({ source: createSource(trimmed), formats: [new TsInputFormat()] })
+    try {
+      expect(await read.getDuration()).toBeCloseTo(0.5, 1)
+    }
+    finally {
+      await read.close()
+    }
   })
 })

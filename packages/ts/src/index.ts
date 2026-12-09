@@ -223,6 +223,15 @@ function parsePmt(payload: Uint8Array): ProgramMapTable | null {
   return pmt
 }
 
+/** The 33-bit 90 kHz clock's span in seconds: it goes round after about 26.5 hours. */
+const CLOCK_WRAP = 2 ** 33 / 90000
+
+/** How long a stream's frames last: the usual step between its times, in order. */
+function frameLengthOf(sortedTimes: number[]): number {
+  const steps = sortedTimes.slice(1).map((time, i) => time - sortedTimes[i]).filter(step => step > 0).sort((a, b) => a - b)
+  return steps.length === 0 ? 0 : steps[Math.floor(steps.length / 2)]
+}
+
 function parsePes(data: Uint8Array): { pts?: number, dts?: number, payload: Uint8Array } | null {
   if (data.length < 9) return null
 
@@ -241,15 +250,15 @@ function parsePes(data: Uint8Array): { pts?: number, dts?: number, payload: Uint
   const ptsDtsFlags = (data[7] >> 6) & 0x03
 
   if (ptsDtsFlags >= 2 && data.length >= 14) {
-    // PTS present
-    pts = (((data[9] >> 1) & 0x07) * 0x100000000) +
+    // PTS present: 33 bits, the top three worth 2^30 each step
+    pts = (((data[9] >> 1) & 0x07) * 0x40000000) +
           ((data[10] << 22) | ((data[11] >> 1) << 15) | (data[12] << 7) | (data[13] >> 1))
     pts = pts / 90000 // Convert to seconds
   }
 
   if (ptsDtsFlags === 3 && data.length >= 19) {
-    // DTS present
-    dts = (((data[14] >> 1) & 0x07) * 0x100000000) +
+    // DTS present, laid out as the PTS
+    dts = (((data[14] >> 1) & 0x07) * 0x40000000) +
           ((data[15] << 22) | ((data[16] >> 1) << 15) | (data[17] << 7) | (data[18] >> 1))
     dts = dts / 90000 // Convert to seconds
   }
@@ -373,6 +382,10 @@ export class TsDemuxer extends Demuxer {
   private pmts: Map<number, ProgramMapTable> = new Map()
   private streams: Map<number, ElementaryStream> = new Map()
   private currentPacketIndex: Map<number, number> = new Map()
+  /** The last time read, on any stream, carried past the clock's wraps: the next is read as the nearest to it. */
+  private lastClock: number | undefined
+  /** The stream's first time on its own clock. Broadcast and HLS clocks start anywhere; times are given from here. */
+  private startTime = 0
 
   get formatName(): string {
     return 'mpegts'
@@ -482,7 +495,8 @@ export class TsDemuxer extends Demuxer {
     stream.pesBuffer = []
     stream.pesLength = 0
 
-    const pes = parsePes(pesData)
+    const parsed = parsePes(pesData)
+    const pes = parsed && this.unwrapClock(parsed)
     if (pes && pes.payload.length > 0) {
       const isKeyframe = isVideoStreamType(stream.streamType)
         ? this.detectKeyframe(pes.payload, stream.streamType)
@@ -510,6 +524,16 @@ export class TsDemuxer extends Demuxer {
         })
       }
     }
+  }
+
+  /** A PES's times carried past the 33-bit clock's wraps, each the nearest to the last time read. */
+  private unwrapClock<T extends { pts?: number, dts?: number }>(pes: T): T {
+    const near = (time: number | undefined, previous: number | undefined): number | undefined =>
+      time === undefined || previous === undefined ? time : time + Math.round((previous - time) / CLOCK_WRAP) * CLOCK_WRAP
+    const pts = near(pes.pts, this.lastClock)
+    const dts = near(pes.dts, pts ?? this.lastClock)
+    this.lastClock = pts ?? dts ?? this.lastClock
+    return { ...pes, pts, dts }
   }
 
   private detectKeyframe(data: Uint8Array, streamType: number): boolean {
@@ -598,17 +622,17 @@ export class TsDemuxer extends Demuxer {
       this.currentPacketIndex.set(stream.pid, 0)
     }
 
-    // Calculate duration
-    let maxDuration = 0
+    // From the first time on any stream to the end of the last frame to show.
+    let start = Number.POSITIVE_INFINITY
+    let end = Number.NEGATIVE_INFINITY
     for (const stream of this.streams.values()) {
-      if (stream.packets.length > 0) {
-        const lastPacket = stream.packets[stream.packets.length - 1]
-        if (lastPacket.pts !== undefined && lastPacket.pts > maxDuration) {
-          maxDuration = lastPacket.pts
-        }
-      }
+      const times = stream.packets.flatMap(packet => packet.pts ?? packet.dts ?? []).sort((a, b) => a - b)
+      if (times.length === 0) continue
+      start = Math.min(start, times[0])
+      end = Math.max(end, times[times.length - 1] + frameLengthOf(times))
     }
-    this._duration = maxDuration
+    this.startTime = Number.isFinite(start) ? start : 0
+    this._duration = Number.isFinite(end) ? end - this.startTime : 0
 
     this._metadata = {}
   }
@@ -625,14 +649,15 @@ export class TsDemuxer extends Demuxer {
         const packet = stream.packets[index]
         this.currentPacketIndex.set(stream.pid, index + 1)
 
+        const fromStart = (time: number | undefined): number | undefined => time === undefined ? undefined : time - this.startTime
         return {
           data: packet.data,
-          timestamp: packet.pts ?? 0,
+          timestamp: fromStart(packet.pts) ?? 0,
           duration: undefined,
           isKeyframe: packet.isKeyframe,
           trackId,
-          pts: packet.pts,
-          dts: packet.dts,
+          pts: fromStart(packet.pts),
+          dts: fromStart(packet.dts),
         }
       }
     }
@@ -644,7 +669,7 @@ export class TsDemuxer extends Demuxer {
     for (const stream of this.streams.values()) {
       for (let i = 0; i < stream.packets.length; i++) {
         const packet = stream.packets[i]
-        if (packet.pts !== undefined && packet.pts >= timeInSeconds) {
+        if (packet.pts !== undefined && packet.pts - this.startTime >= timeInSeconds) {
           // Find nearest keyframe
           for (let j = i; j >= 0; j--) {
             if (stream.packets[j].isKeyframe) {
