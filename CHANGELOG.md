@@ -1,5 +1,21 @@
 # Changelog
 
+[Compare changes](https://github.com/stacksjs/ts-videos/compare/v0.5.1...v0.6.0)
+
+## ✨ Features
+
+- **url-transform**: add zero-ffmpeg video URL transform parser and SVG waveform ([fdf5c33](https://github.com/stacksjs/ts-videos/commit/fdf5c33)) _(by Chris)_
+
+## 🐛 Bug Fixes
+
+- **webm**: read MediaRecorder recordings to the end ([b346b1d](https://github.com/stacksjs/ts-videos/commit/b346b1d)) _(by glennmichael123)_
+- **ts**: time MPEG-TS from the stream's first timestamp ([3f5a5f4](https://github.com/stacksjs/ts-videos/commit/3f5a5f4)) _(by glennmichael123)_
+
+## Contributors
+
+- _Chris_
+- _glennmichael123_
+
 [Compare changes](https://github.com/stacksjs/ts-videos/compare/v0.5.0...v0.5.1)
 
 ## 🚀 Features

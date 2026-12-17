@@ -10,14 +10,14 @@
     },
     "packages/mp4": {
       "name": "@ts-videos/mp4",
-      "version": "0.4.0",
+      "version": "0.6.0",
       "peerDependencies": {
         "ts-videos": "workspace:*",
       },
     },
     "packages/ts": {
       "name": "@ts-videos/ts",
-      "version": "0.4.0",
+      "version": "0.6.0",
       "devDependencies": {
         "bun-plugin-dtsx": "^0.11.13",
         "ts-videos": "workspace:*",
@@ -28,7 +28,7 @@
     },
     "packages/ts-videos": {
       "name": "ts-videos",
-      "version": "0.4.0",
+      "version": "0.6.0",
       "bin": {
         "ts-videos": "./dist/bin/cli.js",
       },
@@ -50,7 +50,7 @@
     },
     "packages/webm": {
       "name": "@ts-videos/webm",
-      "version": "0.4.0",
+      "version": "0.6.0",
       "peerDependencies": {
         "ts-videos": "workspace:*",
       },
