@@ -62,6 +62,7 @@ export * from './thumbnails'
 
 // Waveform generation
 export * from './waveform'
+export * from './url-transform'
 
 // Audio analysis
 export * from './audio-analysis'
